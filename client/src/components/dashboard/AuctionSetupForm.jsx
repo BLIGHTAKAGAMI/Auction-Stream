@@ -1,5 +1,8 @@
-import { useState } from 'react';
-import { isActiveStatus } from '../../utils/constants';
+import { useEffect, useRef, useState } from 'react';
+import { isValidClientMediaUrl, resolveMediaUrl } from '../../config/server';
+import { useSettings } from '../../context/SettingsContext';
+import { isActiveStatus, ITEM_DISPLAY_MODES } from '../../utils/constants';
+import { ALLOWED_IMAGE_TYPES, uploadMediaFile } from '../../utils/upload';
 
 function NumberField({ id, label, value, onChange, hint, min = 1, ...rest }) {
   return (
@@ -23,7 +26,7 @@ function NumberField({ id, label, value, onChange, hint, min = 1, ...rest }) {
 }
 
 /**
- * Form pengaturan item lelang + Pengaturan Lanjutan.
+ * Form pengaturan item lelang + media gambar + Pengaturan Lanjutan.
  * Perubahan form hanya dikirim saat host menekan START.
  */
 export default function AuctionSetupForm({
@@ -32,9 +35,39 @@ export default function AuctionSetupForm({
   error = '',
   status = 'IDLE',
   disabled = false,
+  hostKey,
 }) {
+  const { t, language, currency, hostKey: ctxHostKey } = useSettings();
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const [previewFailed, setPreviewFailed] = useState(false);
+
+  const fileInputRef = useRef(null);
+  const mountedRef = useRef(true);
   const active = isActiveStatus(status);
+  const effectiveHostKey = hostKey ?? ctxHostKey ?? '';
+
+  const itemDisplayMode = form.itemDisplayMode || 'text';
+  const itemImageUrl = form.itemImageUrl || '';
+  const showImageFields =
+    itemDisplayMode === 'image_text' || itemDisplayMode === 'image_only';
+  const resolvedPreviewUrl = resolveMediaUrl(itemImageUrl);
+  const currencySuffix =
+    currency?.type === 'text' && typeof currency?.value === 'string' && currency.value.trim()
+      ? ` (${currency.value.trim()})`
+      : '';
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setPreviewFailed(false);
+  }, [itemImageUrl]);
 
   const update = (field) => (value) => {
     onChange({ ...form, [field]: value });
@@ -44,29 +77,71 @@ export default function AuctionSetupForm({
     onChange({ ...form, [field]: event.target.value });
   };
 
+  const handleUploadItemImage = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setUploading(true);
+    setUploadError('');
+
+    try {
+      const result = await uploadMediaFile(file, {
+        kind: 'item',
+        hostKey: effectiveHostKey,
+      });
+      if (!mountedRef.current) return;
+      onChange({ ...form, itemImageUrl: result.url });
+      setPreviewFailed(false);
+    } catch (err) {
+      if (mountedRef.current) {
+        setUploadError(err?.message || 'Upload gagal.');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUploading(false);
+      }
+    }
+  };
+
+  const handleClearImage = () => {
+    onChange({ ...form, itemImageUrl: '' });
+    setUploadError('');
+    setPreviewFailed(false);
+  };
+
+  const displayModeLabel = (mode) => {
+    switch (mode) {
+      case 'image_text':
+        return t('setup.modeImageText');
+      case 'image_only':
+        return t('setup.modeImageOnly');
+      case 'text':
+      default:
+        return t('setup.modeText');
+    }
+  };
+
   return (
     <section className="panel p-5 sm:p-6" aria-labelledby="auction-setup-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className="eyebrow">Konfigurasi Lelang</p>
+          <p className="eyebrow">{t('setup.eyebrow')}</p>
           <h2 id="auction-setup-title" className="mt-1 text-lg font-bold text-slate-50">
-            Pengaturan Item
+            {t('setup.title')}
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Isi detail barang lalu tekan <span className="font-semibold text-gold-300">START</span>{' '}
-            pada panel kontrol.
-          </p>
+          <p className="mt-1 text-sm text-slate-400">{t('setup.subtitle')}</p>
         </div>
         {active ? (
           <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-[11px] font-semibold text-amber-200">
-            Perubahan berlaku untuk lelang berikutnya
+            {t('setup.activeNotice')}
           </span>
         ) : null}
       </div>
 
       <div className="mt-5 space-y-5">
         <label htmlFor="itemName" className="block">
-          <span className="field-label">Nama Barang</span>
+          <span className="field-label">{t('setup.itemName')}</span>
           <input
             id="itemName"
             name="itemName"
@@ -75,51 +150,179 @@ export default function AuctionSetupForm({
             value={form.itemName}
             onChange={updateFromEvent('itemName')}
             disabled={disabled}
-            placeholder="Contoh: Mechanical Keyboard Custom 65%"
+            placeholder={t('setup.itemNamePlaceholder')}
             className="field-input"
             autoComplete="off"
           />
-          <span className="field-hint">Wajib diisi, maksimal 120 karakter.</span>
+          <span className="field-hint">{t('setup.itemNameHint')}</span>
         </label>
+
+        {/* Item display mode & media */}
+        <div className="space-y-3 rounded-2xl border border-white/10 bg-ink-950/45 p-4">
+          <div>
+            <span id="item-display-mode-label" className="field-label">
+              {t('setup.itemDisplayMode')}
+            </span>
+            <div
+              role="group"
+              aria-labelledby="item-display-mode-label"
+              className="flex flex-wrap gap-2"
+            >
+              {ITEM_DISPLAY_MODES.map((mode) => {
+                const selected = itemDisplayMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={selected}
+                    disabled={disabled}
+                    onClick={() => update('itemDisplayMode')(mode)}
+                    className={`rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+                      selected
+                        ? 'border-gold-400/60 bg-gold-400/15 text-gold-200'
+                        : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20 hover:bg-white/[0.06]'
+                    } disabled:cursor-not-allowed disabled:opacity-50`}
+                  >
+                    {displayModeLabel(mode)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {showImageFields ? (
+            <div className="space-y-3 border-t border-white/10 pt-3">
+              <label htmlFor="itemImageUrl" className="block">
+                <span className="field-label">{t('setup.itemImageUrl')}</span>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    id="itemImageUrl"
+                    name="itemImageUrl"
+                    type="text"
+                    maxLength={1000}
+                    value={itemImageUrl}
+                    onChange={(event) => {
+                      update('itemImageUrl')(event.target.value);
+                      if (uploadError) setUploadError('');
+                    }}
+                    disabled={disabled || uploading}
+                    placeholder={t('setup.itemImagePlaceholder')}
+                    className="field-input font-mono"
+                    autoComplete="off"
+                  />
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={ALLOWED_IMAGE_TYPES.join(',')}
+                    aria-label={t('common.uploadImage')}
+                    className="sr-only"
+                    disabled={disabled || uploading}
+                    onChange={handleUploadItemImage}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={disabled || uploading}
+                    className="btn-secondary shrink-0"
+                  >
+                    {uploading ? t('common.uploading') : t('common.uploadImage')}
+                  </button>
+                  {itemImageUrl.trim() !== '' ? (
+                    <button
+                      type="button"
+                      onClick={handleClearImage}
+                      disabled={disabled || uploading}
+                      className="btn-ghost shrink-0"
+                    >
+                      {t('common.clear')}
+                    </button>
+                  ) : null}
+                </div>
+                <span className="field-hint">{t('setup.itemImageHint')}</span>
+              </label>
+
+              {uploadError ? (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+                >
+                  {uploadError}
+                </p>
+              ) : null}
+
+              {itemImageUrl.trim() !== '' ? (
+                <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-ink-950/70 p-2.5">
+                  {resolvedPreviewUrl && !previewFailed ? (
+                    <img
+                      src={resolvedPreviewUrl}
+                      alt={form.itemName?.trim() || t('setup.itemImageUrl')}
+                      onError={() => setPreviewFailed(true)}
+                      className="h-16 w-16 shrink-0 rounded-lg border border-white/10 bg-ink-900 object-contain"
+                    />
+                  ) : (
+                    <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg border border-dashed border-white/15 bg-ink-900 text-xs text-slate-500">
+                      —
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    {!isValidClientMediaUrl(itemImageUrl) ? (
+                      <p className="text-xs text-amber-300">{t('common.orPasteUrl')}</p>
+                    ) : previewFailed ? (
+                      <p className="text-xs text-amber-300">
+                        {language === 'en'
+                          ? 'Image failed to load for preview; check the URL or upload again.'
+                          : 'Gambar gagal dimuat untuk pratinjau, periksa URL atau unggah ulang.'}
+                      </p>
+                    ) : (
+                      <p className="truncate font-mono text-xs text-slate-300">
+                        {itemImageUrl.trim()}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
 
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           <NumberField
             id="openBid"
-            label="Open Bid (Rp)"
+            label={`${t('setup.openBid')}${currencySuffix}`}
             value={form.openBid}
             onChange={update('openBid')}
             disabled={disabled}
             min={1}
-            hint="Harga pembuka lelang."
+            hint={t('setup.openBidHint')}
           />
           <NumberField
             id="bidIncrement"
-            label="Bid Increment (Rp)"
+            label={`${t('setup.bidIncrement')}${currencySuffix}`}
             value={form.bidIncrement}
             onChange={update('bidIncrement')}
             disabled={disabled}
             min={1}
-            hint="Kelipatan minimum kenaikan bid."
+            hint={t('setup.bidIncrementHint')}
           />
           <NumberField
             id="durationSeconds"
-            label="Durasi Timer (detik)"
+            label={t('setup.durationSeconds')}
             value={form.durationSeconds}
             onChange={update('durationSeconds')}
             disabled={disabled}
             min={1}
             max={86400}
-            hint="1–86.400 detik."
+            hint={t('setup.durationSecondsHint')}
           />
           <NumberField
             id="binPrice"
-            label="Harga BIN (opsional)"
+            label={t('setup.binPrice')}
             value={form.binPrice}
             onChange={update('binPrice')}
             disabled={disabled}
             min={1}
-            placeholder="Kosongkan bila BIN nonaktif"
-            hint="Harus lebih besar dari open bid."
+            placeholder={t('setup.binPricePlaceholder')}
+            hint={t('setup.binPriceHint')}
           />
         </div>
 
@@ -133,10 +336,10 @@ export default function AuctionSetupForm({
           >
             <span>
               <span className="block text-sm font-semibold text-slate-100">
-                Pengaturan Lanjutan
+                {t('setup.advancedTitle')}
               </span>
               <span className="mt-0.5 block text-xs text-slate-500">
-                Angka polos, anti-typo cap, dan anti-sniping
+                {t('setup.advancedSubtitle')}
               </span>
             </span>
             <svg
@@ -159,9 +362,11 @@ export default function AuctionSetupForm({
             <div id="advanced-settings" className="space-y-5 border-t border-white/10 px-4 py-5">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <p className="text-sm font-medium text-slate-200">Terima Angka Polos</p>
+                  <p className="text-sm font-medium text-slate-200">
+                    {t('setup.allowPlainNumber')}
+                  </p>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    Jika aktif, penonton cukup mengetik angka tanpa prefix <code>!bid</code>.
+                    {t('setup.allowPlainNumberHint')}
                   </p>
                 </div>
                 <label className="inline-flex cursor-pointer items-center gap-3">
@@ -174,14 +379,14 @@ export default function AuctionSetupForm({
                   />
                   <span className="relative h-6 w-11 rounded-full bg-slate-700 transition peer-checked:bg-gold-500 peer-focus-visible:ring-2 peer-focus-visible:ring-gold-300 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-ink-900 after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-5" />
                   <span className="min-w-[3.5rem] text-xs font-semibold text-slate-300">
-                    {form.allowPlainNumber ? 'Aktif' : 'Nonaktif'}
+                    {form.allowPlainNumber ? t('common.active') : t('common.inactive')}
                   </span>
                 </label>
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 <label htmlFor="plainNumberMultiplier" className="block">
-                  <span className="field-label">Multiplier Angka Polos</span>
+                  <span className="field-label">{t('setup.plainMultiplier')}</span>
                   <select
                     id="plainNumberMultiplier"
                     name="plainNumberMultiplier"
@@ -190,38 +395,38 @@ export default function AuctionSetupForm({
                     disabled={disabled || !form.allowPlainNumber}
                     className="field-select"
                   >
-                    <option value="1000">×1000 (150 → Rp 150.000)</option>
-                    <option value="1">×1 (nominal penuh)</option>
+                    <option value="1000">{t('setup.plainMultiplier1000')}</option>
+                    <option value="1">{t('setup.plainMultiplier1')}</option>
                   </select>
-                  <span className="field-hint">Berlaku untuk angka polos &lt; 1000.</span>
+                  <span className="field-hint">{t('setup.plainMultiplierHint')}</span>
                 </label>
 
                 <NumberField
                   id="antiTypoCapMultiplier"
-                  label="Anti-Typo Cap (× increment)"
+                  label={t('setup.antiTypoCap')}
                   value={form.antiTypoCapMultiplier}
                   onChange={update('antiTypoCapMultiplier')}
                   disabled={disabled}
                   min={0}
-                  hint="0 = nonaktif. Default 10×."
+                  hint={t('setup.antiTypoCapHint')}
                 />
                 <NumberField
                   id="antiSnipeThresholdSec"
-                  label="Ambang Anti-Sniping (detik)"
+                  label={t('setup.antiSnipeThreshold')}
                   value={form.antiSnipeThresholdSec}
                   onChange={update('antiSnipeThresholdSec')}
                   disabled={disabled}
                   min={0}
-                  hint="Bid di bawah ambang memperpanjang timer. 0 = nonaktif."
+                  hint={t('setup.antiSnipeThresholdHint')}
                 />
                 <NumberField
                   id="antiSnipeExtendSec"
-                  label="Perpanjangan Anti-Sniping (detik)"
+                  label={t('setup.antiSnipeExtend')}
                   value={form.antiSnipeExtendSec}
                   onChange={update('antiSnipeExtendSec')}
                   disabled={disabled}
                   min={0}
-                  hint="Tambahan waktu tiap perpanjangan."
+                  hint={t('setup.antiSnipeExtendHint')}
                 />
               </div>
             </div>
