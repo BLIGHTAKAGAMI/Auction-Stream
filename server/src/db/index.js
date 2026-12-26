@@ -17,6 +17,16 @@ export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS auctions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_name TEXT NOT NULL,
+    item_display_mode TEXT NOT NULL DEFAULT 'text'
+        CHECK (item_display_mode IN ('text', 'image_text', 'image_only')),
+    item_image_url TEXT NULL,
+    currency_type TEXT NOT NULL DEFAULT 'text'
+        CHECK (currency_type IN ('text', 'emoji', 'image')),
+    currency_value TEXT NOT NULL DEFAULT 'Rp',
+    currency_position TEXT NOT NULL DEFAULT 'prefix'
+        CHECK (currency_position IN ('prefix', 'suffix')),
+    thousand_separator TEXT NOT NULL DEFAULT '.'
+        CHECK (thousand_separator IN ('.', ',')),
     open_bid INTEGER NOT NULL,
     bid_increment INTEGER NOT NULL,
     bin_price INTEGER NULL,
@@ -66,7 +76,55 @@ CREATE TABLE IF NOT EXISTS blacklist (
     created_at INTEGER NOT NULL,
     UNIQUE(platform, username)
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    language TEXT NOT NULL DEFAULT 'id'
+        CHECK (language IN ('id', 'en')),
+    currency_type TEXT NOT NULL DEFAULT 'text'
+        CHECK (currency_type IN ('text', 'emoji', 'image')),
+    currency_value TEXT NOT NULL DEFAULT 'Rp',
+    currency_position TEXT NOT NULL DEFAULT 'prefix'
+        CHECK (currency_position IN ('prefix', 'suffix')),
+    thousand_separator TEXT NOT NULL DEFAULT '.'
+        CHECK (thousand_separator IN ('.', ',')),
+    overlay_position TEXT NOT NULL DEFAULT 'bottom'
+        CHECK (overlay_position IN ('bottom', 'top', 'bottom-left', 'bottom-right')),
+    overlay_compact INTEGER NOT NULL DEFAULT 0
+        CHECK (overlay_compact IN (0, 1)),
+    updated_at INTEGER NOT NULL
+);
 `;
+
+const AUCTION_MIGRATION_COLUMNS = [
+  {
+    name: 'item_display_mode',
+    definition:
+      "TEXT NOT NULL DEFAULT 'text' CHECK (item_display_mode IN ('text', 'image_text', 'image_only'))",
+  },
+  {
+    name: 'item_image_url',
+    definition: 'TEXT NULL',
+  },
+  {
+    name: 'currency_type',
+    definition:
+      "TEXT NOT NULL DEFAULT 'text' CHECK (currency_type IN ('text', 'emoji', 'image'))",
+  },
+  {
+    name: 'currency_value',
+    definition: "TEXT NOT NULL DEFAULT 'Rp'",
+  },
+  {
+    name: 'currency_position',
+    definition:
+      "TEXT NOT NULL DEFAULT 'prefix' CHECK (currency_position IN ('prefix', 'suffix'))",
+  },
+  {
+    name: 'thousand_separator',
+    definition: "TEXT NOT NULL DEFAULT '.' CHECK (thousand_separator IN ('.', ','))",
+  },
+];
 
 /**
  * Menentukan path database dari argumen/DB_PATH.
@@ -79,8 +137,28 @@ export function resolveDatabasePath(dbPath = process.env.DB_PATH) {
   return path.isAbsolute(dbPath) ? dbPath : path.resolve(SERVER_ROOT, dbPath);
 }
 
+/**
+ * Menambahkan kolom baru pada database SQLite legacy tanpa menghapus baris lama,
+ * serta memastikan singleton row app_settings (id = 1) tersedia.
+ */
+export function migrateSchema(db) {
+  const existingColumns = new Set(
+    db.prepare('PRAGMA table_info(auctions)').all().map((col) => col.name)
+  );
+
+  for (const col of AUCTION_MIGRATION_COLUMNS) {
+    if (!existingColumns.has(col.name)) {
+      db.exec(`ALTER TABLE auctions ADD COLUMN ${col.name} ${col.definition};`);
+    }
+  }
+
+  db.prepare('INSERT OR IGNORE INTO app_settings (id, updated_at) VALUES (1, ?)').run(Date.now());
+  return db;
+}
+
 export function initializeSchema(db) {
   db.exec(SCHEMA_SQL);
+  migrateSchema(db);
   return db;
 }
 

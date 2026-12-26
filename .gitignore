@@ -4,3 +4,9 @@ client/dist/
 .env
 .env.*
 *.log
+arsitektur_sistem_data.md
+checklist_pengerjaan_proyek.md
+panduan_ai_coding_agent.md
+product_requirements_document.md
+docs/superpowers/
+.superpowers/
