@@ -583,9 +583,9 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
           {/* ---------------------------------------------------------------- */}
           {/* Left column: Pinned Live Stage + Compact Top 3 Leaderboard       */}
           {/* ---------------------------------------------------------------- */}
-          <div className="scroll-slim flex min-h-0 flex-col gap-4 lg:col-span-5 lg:overflow-y-auto lg:pr-1">
+          <div className="scroll-slim flex min-h-0 flex-col gap-3 lg:col-span-5 lg:overflow-y-auto lg:pb-4 lg:pr-1">
             <section
-              className="panel relative overflow-hidden p-4 sm:p-5"
+              className="panel relative shrink-0 overflow-hidden p-4"
               aria-labelledby="auction-status-title"
             >
               <div
@@ -620,7 +620,7 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
 
                 {/* Timer + Progress + Anti-snipe zone */}
                 <div
-                  className={`mt-4 rounded-xl border px-3.5 py-2.5 ${
+                  className={`mt-3 rounded-xl border px-3.5 py-2 ${
                     timerDanger
                       ? 'border-rose-400/40 bg-rose-500/10'
                       : 'border-white/10 bg-ink-950/60'
@@ -665,8 +665,8 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
                 </div>
 
                 {/* Prices */}
-                <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  <div className="rounded-xl border border-gold-500/25 bg-gold-500/[0.07] p-3">
+                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="rounded-xl border border-gold-500/25 bg-gold-500/[0.07] p-2.5">
                     <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-gold-300/80">
                       {t('stage.currentPrice')}
                     </p>
@@ -684,7 +684,7 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
                     <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
                       {t('stage.minNextBid')}
                     </p>
@@ -702,7 +702,7 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
                     <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
                       {t('stage.binPrice')}
                     </p>
@@ -737,7 +737,7 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
                 ) : null}
 
                 {/* 6 Control Buttons */}
-                <div className="mt-4 border-t border-white/10 pt-3.5">
+                <div className="mt-3 border-t border-white/10 pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                       {t('stage.controls')}
@@ -810,7 +810,7 @@ function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
             </section>
 
             <section
-              className="panel p-4 sm:p-5"
+              className="panel shrink-0 p-4"
               aria-labelledby="leaderboard-title"
             >
               <div className="flex items-center justify-between gap-2">
