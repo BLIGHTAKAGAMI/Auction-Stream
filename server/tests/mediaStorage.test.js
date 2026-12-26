@@ -64,6 +64,20 @@ describe('mediaStorage', () => {
       ]);
       expect(detectImageMimeFromMagicBytes(wavBuf)).toBeNull();
     });
+
+    it('rejects spoofed WebP signature bytes with bit 7 set', async () => {
+      const bit7WebpBuf = Buffer.from([
+        0xd2, 0xc9, 0xc6, 0xc6,
+        0x24, 0x00, 0x00, 0x00,
+        0xd7, 0xc5, 0xc2, 0xd0,
+      ]);
+      expect(detectImageMimeFromMagicBytes(bit7WebpBuf)).toBeNull();
+
+      const storage = createMediaStorage({ env: {}, localUploadDir: tempDir });
+      await expect(
+        storage.save({ buffer: bit7WebpBuf, declaredMime: 'image/webp' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' });
+    });
   });
 
   describe('local mode', () => {

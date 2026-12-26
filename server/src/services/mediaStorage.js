@@ -75,8 +75,8 @@ export function detectImageMimeFromMagicBytes(buffer) {
 
   if (
     buf.length >= 12 &&
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    buf.subarray(0, 4).toString('latin1') === 'RIFF' &&
+    buf.subarray(8, 12).toString('latin1') === 'WEBP'
   ) {
     return 'image/webp';
   }

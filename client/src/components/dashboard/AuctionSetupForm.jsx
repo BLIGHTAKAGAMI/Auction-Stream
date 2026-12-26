@@ -45,6 +45,8 @@ export default function AuctionSetupForm({
 
   const fileInputRef = useRef(null);
   const mountedRef = useRef(true);
+  const formRef = useRef(form);
+  formRef.current = form;
   const active = isActiveStatus(status);
   const effectiveHostKey = hostKey ?? ctxHostKey ?? '';
 
@@ -70,11 +72,11 @@ export default function AuctionSetupForm({
   }, [itemImageUrl]);
 
   const update = (field) => (value) => {
-    onChange({ ...form, [field]: value });
+    onChange({ ...formRef.current, [field]: value });
   };
 
   const updateFromEvent = (field) => (event) => {
-    onChange({ ...form, [field]: event.target.value });
+    onChange({ ...formRef.current, [field]: event.target.value });
   };
 
   const handleUploadItemImage = async (event) => {
@@ -91,7 +93,7 @@ export default function AuctionSetupForm({
         hostKey: effectiveHostKey,
       });
       if (!mountedRef.current) return;
-      onChange({ ...form, itemImageUrl: result.url });
+      onChange({ ...formRef.current, itemImageUrl: result.url });
       setPreviewFailed(false);
     } catch (err) {
       if (mountedRef.current) {
@@ -105,7 +107,7 @@ export default function AuctionSetupForm({
   };
 
   const handleClearImage = () => {
-    onChange({ ...form, itemImageUrl: '' });
+    onChange({ ...formRef.current, itemImageUrl: '' });
     setUploadError('');
     setPreviewFailed(false);
   };

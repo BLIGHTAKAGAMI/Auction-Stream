@@ -226,6 +226,79 @@ describe('Dashboard — autentikasi host & HostUnlockScreen', () => {
     expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBe('stored-valid-key');
   });
 
+  it('mempertahankan HOST_KEY tersimpan saat POST /api/auth/verify mengembalikan HTTP 503', async () => {
+    global.fetch.mockImplementation((url, options = {}) => {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: true }));
+      }
+      if (target.startsWith('/api/auth/verify') && options.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            { error: { code: 'SERVICE_UNAVAILABLE', message: 'Starting up' } },
+            { ok: false, status: 503 },
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+
+    window.localStorage.setItem(HOST_KEY_STORAGE_KEY, 'stored-valid-key');
+    await setup({ state: liveState(), initialHostKey: 'stored-valid-key' });
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/503/);
+    expect(alert).not.toHaveTextContent('Host key tidak valid atau ditolak server.');
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBe('stored-valid-key');
+    expect(mockSocket.callCount).toBe(0);
+  });
+
+  it('menghapus HOST_KEY tersimpan dan menampilkan invalidKey saat POST /api/auth/verify mengembalikan HTTP 401', async () => {
+    global.fetch.mockImplementation((url, options = {}) => {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: true }));
+      }
+      if (target.startsWith('/api/auth/verify') && options.method === 'POST') {
+        return Promise.resolve(
+          jsonResponse(
+            { error: { code: 'UNAUTHORIZED', message: 'Host key salah' } },
+            { ok: false, status: 401 },
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+
+    window.localStorage.setItem(HOST_KEY_STORAGE_KEY, 'expired-key');
+    await setup({ state: liveState(), initialHostKey: 'expired-key' });
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Host key tidak valid atau ditolak server.',
+    );
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBeNull();
+    expect(mockSocket.callCount).toBe(0);
+  });
+
+  it('menjaga state terkunci dan HOST_KEY saat GET /api/auth/status mengembalikan HTTP 503 dengan key tersimpan', async () => {
+    global.fetch.mockImplementation((url) => {
+      if (String(url).startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({}, { ok: false, status: 503 }));
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+
+    window.localStorage.setItem(HOST_KEY_STORAGE_KEY, 'stored-valid-key');
+    await setup({ state: liveState(), initialHostKey: 'stored-valid-key' });
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/503/);
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBe('stored-valid-key');
+    expect(mockSocket.callCount).toBe(0);
+  });
+
   it('kembali ke HostUnlockScreen saat socket melaporkan authError', async () => {
     const { update } = await setup({
       state: liveState(),
@@ -424,6 +497,57 @@ describe('Dashboard — form & kontrol lelang', () => {
 
     expect(screen.getByLabelText(/Gambar Barang/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Upload Gambar' })).toBeInTheDocument();
+  });
+
+  it('tidak menimpa perubahan itemName saat upload gambar item selesai secara asinkron', async () => {
+    let resolveUpload;
+    global.fetch.mockImplementation((url, options = {}) => {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: false }));
+      }
+      if (target.startsWith('/api/auctions/history')) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (target === '/api/uploads' && options.method === 'POST') {
+        return new Promise((resolve) => {
+          resolveUpload = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+
+    await setup();
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Setup Item/i);
+    fireEvent.click(screen.getByRole('button', { name: 'Gambar + Teks' }));
+
+    const fileInput = screen.getByLabelText('Upload Gambar', { selector: 'input[type="file"]' });
+    const file = new File(['png-data'], 'photo.png', { type: 'image/png' });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    await waitFor(() => expect(resolveUpload).toBeTypeOf('function'));
+
+    fireEvent.change(screen.getByLabelText(/Nama Barang/), {
+      target: { value: 'Keyboard Diedit Saat Upload' },
+    });
+
+    await act(async () => {
+      resolveUpload(
+        jsonResponse({
+          url: '/uploads/item/uploaded-keyboard.png',
+          mimeType: 'image/png',
+          size: 8,
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByLabelText(/Gambar Barang/)).toHaveValue(
+        '/uploads/item/uploaded-keyboard.png',
+      ),
+    );
+    expect(screen.getByLabelText(/Nama Barang/)).toHaveValue('Keyboard Diedit Saat Upload');
   });
 
   it('status LIVE mengaktifkan PAUSE/STOP/RESET/UNDO dan menonaktifkan START/RESUME', async () => {

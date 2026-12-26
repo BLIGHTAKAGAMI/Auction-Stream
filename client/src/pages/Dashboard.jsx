@@ -986,17 +986,31 @@ export default function Dashboard() {
         const res = await fetch(apiUrl('/api/auth/status'));
         if (!res || !res.ok) {
           if (mountedRef.current) {
-            setAuthRequired(false);
-            setAuthStatus('open');
+            if (initialKey) {
+              const detail = res?.status ? ` (HTTP ${res.status})` : '';
+              setAuthRequired(true);
+              setUnlockError(`${t('header.reconnectingAlert')}${detail}`);
+              setAuthStatus('locked');
+            } else {
+              setAuthRequired(false);
+              setAuthStatus('open');
+            }
           }
           return;
         }
         const data = await res.json().catch(() => null);
         required = data?.required === true;
-      } catch {
+      } catch (err) {
         if (mountedRef.current) {
-          setAuthRequired(false);
-          setAuthStatus('open');
+          if (initialKey) {
+            const detail = err?.message ? ` (${err.message})` : '';
+            setAuthRequired(true);
+            setUnlockError(`${t('header.reconnectingAlert')}${detail}`);
+            setAuthStatus('locked');
+          } else {
+            setAuthRequired(false);
+            setAuthStatus('open');
+          }
         }
         return;
       }
@@ -1035,9 +1049,13 @@ export default function Dashboard() {
           persistHostKey(initialKey);
           setUnlockError(null);
           setAuthStatus('unlocked');
-        } else {
+        } else if (verifyRes && verifyRes.status === 401) {
           persistHostKey('');
           setUnlockError(t('unlock.invalidKey'));
+          setAuthStatus('locked');
+        } else {
+          const detail = verifyRes?.status ? ` (HTTP ${verifyRes.status})` : '';
+          setUnlockError(`${t('header.reconnectingAlert')}${detail}`);
           setAuthStatus('locked');
         }
       } catch (err) {
