@@ -147,8 +147,8 @@ describe('pgRepository & database factory', () => {
     expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('$1'), [10, 0]);
   });
 
-  it('updateSettings persists partial settings patch via parameterized SQL and returns full settings object', async () => {
-    let currentRow = {
+  it('updateSettings persists partial settings patch via parameterized atomic COALESCE SQL without pre-SELECT', async () => {
+    const initialRow = {
       id: 1,
       language: 'id',
       currency_type: 'text',
@@ -159,29 +159,60 @@ describe('pgRepository & database factory', () => {
       overlay_compact: false,
       updated_at: '1000',
     };
+    let committedRow = { ...initialRow };
+    let workingRow = null;
+    const txLog = [];
 
-    const pool = createMockPool(async (sql, params) => {
-      if (sql.trim().startsWith('SELECT * FROM app_settings')) {
-        return { rows: [currentRow], rowCount: 1 };
-      }
-      if (sql.trim().startsWith('UPDATE app_settings')) {
-        expect(sql).toContain('$1');
-        expect(sql).toContain('$8');
-        currentRow = {
-          id: 1,
-          language: params[0],
-          currency_type: params[1],
-          currency_value: params[2],
-          currency_position: params[3],
-          thousand_separator: params[4],
-          overlay_position: params[5],
-          overlay_compact: params[6],
-          updated_at: String(params[7]),
-        };
-        return { rows: [currentRow], rowCount: 1 };
-      }
-      throw new Error(`Unexpected query: ${sql}`);
-    });
+    const client = {
+      query: vi.fn(async (sql, params) => {
+        const trimmed = sql.trim();
+        if (trimmed === 'BEGIN') {
+          txLog.push('BEGIN');
+          workingRow = { ...committedRow };
+          return { rows: [], rowCount: 0 };
+        }
+        if (trimmed === 'COMMIT') {
+          txLog.push('COMMIT');
+          committedRow = { ...workingRow };
+          workingRow = null;
+          return { rows: [], rowCount: 0 };
+        }
+        if (trimmed === 'ROLLBACK') {
+          txLog.push('ROLLBACK');
+          workingRow = null;
+          return { rows: [], rowCount: 0 };
+        }
+        if (trimmed.startsWith('UPDATE app_settings')) {
+          txLog.push('UPDATE');
+          expect(sql).toContain('COALESCE($1, language)');
+          expect(sql).toContain('$8');
+          const row = workingRow ?? committedRow;
+          const next = {
+            id: 1,
+            language: params[0] ?? row.language,
+            currency_type: params[1] ?? row.currency_type,
+            currency_value: params[2] ?? row.currency_value,
+            currency_position: params[3] ?? row.currency_position,
+            thousand_separator: params[4] ?? row.thousand_separator,
+            overlay_position: params[5] ?? row.overlay_position,
+            overlay_compact: params[6] ?? row.overlay_compact,
+            updated_at: String(params[7]),
+          };
+          if (workingRow) workingRow = next;
+          return { rows: [next], rowCount: 1 };
+        }
+        throw new Error(`Unexpected query: ${sql}`);
+      }),
+      release: vi.fn(),
+    };
+
+    const pool = {
+      query: vi.fn(async (sql) => {
+        throw new Error(`Expected transactional client.query, got pool.query: ${sql}`);
+      }),
+      connect: vi.fn(async () => client),
+      end: vi.fn(async () => {}),
+    };
 
     const repo = createPgRepository(pool);
     const updated = await repo.updateSettings(
@@ -207,6 +238,83 @@ describe('pgRepository & database factory', () => {
       },
       updatedAt: 9999,
     });
+    expect(txLog).toEqual(['BEGIN', 'UPDATE', 'COMMIT']);
+    expect(client.release).toHaveBeenCalledTimes(1);
+
+    // Invalid cross-field update (switching to image with existing 'Rp' value) must ROLLBACK.
+    txLog.length = 0;
+    await expect(
+      repo.updateSettings({ currency: { type: 'image' } }, 10000),
+    ).rejects.toMatchObject({
+      name: 'RepositoryError',
+      code: 'INVALID_INPUT',
+    });
+    expect(txLog).toEqual(['BEGIN', 'UPDATE', 'ROLLBACK']);
+    expect(committedRow.currency_type).toBe('text');
+    expect(committedRow.updated_at).toBe('9999');
+    expect(client.release).toHaveBeenCalledTimes(2);
+  });
+
+  it('insertBid executes a single INSERT query without pre-SELECT and maps 23503 to AUCTION_NOT_FOUND', async () => {
+    const okPool = createMockPool(async () => ({
+      rows: [
+        {
+          id: '15',
+          auction_id: '42',
+          platform: 'tiktok',
+          username: 'budi',
+          display_name: 'Budi',
+          amount: '150000',
+          raw_message: '!bid 150k',
+          is_valid: true,
+          server_timestamp: '1700000000100',
+        },
+      ],
+      rowCount: 1,
+    }));
+
+    const okRepo = createPgRepository(okPool);
+    const bid = await okRepo.insertBid({
+      auctionId: 42,
+      platform: 'TikTok',
+      username: '@Budi',
+      displayName: 'Budi',
+      amount: 150000,
+      rawMessage: '!bid 150k',
+      serverTimestamp: 1700000000100,
+    });
+    expect(okPool.query).toHaveBeenCalledTimes(1);
+    expect(okPool.query.mock.calls[0][0]).toMatch(/INSERT INTO bids/i);
+    expect(bid).toMatchObject({
+      id: 15,
+      auctionId: 42,
+      platform: 'tiktok',
+      username: 'budi',
+      amount: 150000,
+      isValid: true,
+      serverTimestamp: 1700000000100,
+    });
+
+    const fkPool = createMockPool(async () => {
+      const err = new Error('insert or update on table "bids" violates foreign key constraint');
+      err.code = '23503';
+      throw err;
+    });
+    const fkRepo = createPgRepository(fkPool);
+    await expect(
+      fkRepo.insertBid({
+        auctionId: 999,
+        platform: 'tiktok',
+        username: 'budi',
+        displayName: 'Budi',
+        amount: 150000,
+        rawMessage: '!bid 150k',
+      }),
+    ).rejects.toMatchObject({
+      name: 'RepositoryError',
+      code: 'AUCTION_NOT_FOUND',
+    });
+    expect(fkPool.query).toHaveBeenCalledTimes(1);
   });
 
   it('factory selects postgres when DATABASE_URL is set and sqlite otherwise', async () => {

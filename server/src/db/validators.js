@@ -102,10 +102,22 @@ export function isValidMediaUrl(url) {
   if (/[\x00-\x1f\x7f]/.test(trimmed)) return false;
 
   if (trimmed.startsWith(UPLOADS_PREFIX)) {
-    if (trimmed.length === UPLOADS_PREFIX.length) return false;
     if (trimmed.includes('\\')) return false;
     const pathname = trimmed.split(/[?#]/, 1)[0];
+    if (pathname.length <= UPLOADS_PREFIX.length) return false;
     if (pathname.split('/').includes('..')) return false;
+
+    let decoded;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      return false;
+    }
+    if (decoded.length <= UPLOADS_PREFIX.length) return false;
+    if (/[\x00-\x1f\x7f]/.test(decoded)) return false;
+    if (decoded.includes('\\')) return false;
+    if (!decoded.startsWith(UPLOADS_PREFIX)) return false;
+    if (decoded.split('/').includes('..')) return false;
     return true;
   }
 

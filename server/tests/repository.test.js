@@ -206,6 +206,26 @@ describe('repository layer (SQLite async)', () => {
         'INVALID_INPUT',
       );
       await expectCode(
+        () => repo.createAuction({ ...BASE_AUCTION, itemDisplayMode: 'image_text', itemImageUrl: '/uploads/%2e%2e/secret' }),
+        'INVALID_INPUT',
+      );
+      await expectCode(
+        () => repo.createAuction({ ...BASE_AUCTION, itemDisplayMode: 'image_text', itemImageUrl: '/uploads/..%2fetc/passwd' }),
+        'INVALID_INPUT',
+      );
+      await expectCode(
+        () => repo.createAuction({ ...BASE_AUCTION, itemDisplayMode: 'image_text', itemImageUrl: '/uploads/?x=1' }),
+        'INVALID_INPUT',
+      );
+      await expectCode(
+        () => repo.createAuction({ ...BASE_AUCTION, itemDisplayMode: 'image_text', itemImageUrl: '/uploads/#a' }),
+        'INVALID_INPUT',
+      );
+      await expectCode(
+        () => repo.createAuction({ ...BASE_AUCTION, itemDisplayMode: 'image_text', itemImageUrl: '/uploads/%ZZ' }),
+        'INVALID_INPUT',
+      );
+      await expectCode(
         () => repo.createAuction({ ...BASE_AUCTION, itemDisplayMode: 'image_text', itemImageUrl: null }),
         'INVALID_INPUT',
       );

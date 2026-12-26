@@ -7,16 +7,17 @@ import {
   mapBid,
   mapBlacklistEntry,
   mapSettings,
-  mergeSettings,
   normalizePlatform,
   normalizeUsername,
   toSafeNumber,
   validateBidInput,
   validateBlacklistEntryInput,
   validateCreateAuctionInput,
+  validateCurrency,
   validateFinalizeAuctionInput,
   validateHistoryInput,
   validateRequiredCurrency,
+  validateSettingsPatch,
 } from './validators.js';
 
 const { Pool } = pg;
@@ -203,25 +204,28 @@ export function createPgRepository(pool) {
 
   async function insertBid(bid = {}) {
     const input = validateBidInput(bid);
-    const existsRes = await pool.query('SELECT id FROM auctions WHERE id = $1', [input.auctionId]);
-    if (existsRes.rows.length === 0) {
-      fail('AUCTION_NOT_FOUND', `Lelang #${input.auctionId} tidak ditemukan`);
+    try {
+      const res = await pool.query(
+        `INSERT INTO bids (auction_id, platform, username, display_name, amount, raw_message, is_valid, server_timestamp)
+         VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7)
+         RETURNING *`,
+        [
+          input.auctionId,
+          input.platform,
+          input.username,
+          input.displayName,
+          input.amount,
+          input.rawMessage,
+          input.serverTimestamp,
+        ],
+      );
+      return mapBid(res.rows[0]);
+    } catch (error) {
+      if (error?.code === '23503') {
+        fail('AUCTION_NOT_FOUND', `Lelang #${input.auctionId} tidak ditemukan`);
+      }
+      throw error;
     }
-    const res = await pool.query(
-      `INSERT INTO bids (auction_id, platform, username, display_name, amount, raw_message, is_valid, server_timestamp)
-       VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7)
-       RETURNING *`,
-      [
-        input.auctionId,
-        input.platform,
-        input.username,
-        input.displayName,
-        input.amount,
-        input.rawMessage,
-        input.serverTimestamp,
-      ],
-    );
-    return mapBid(res.rows[0]);
   }
 
   async function invalidateBid(bidId) {
@@ -336,33 +340,64 @@ export function createPgRepository(pool) {
     return mapSettings(res.rows[0] ?? null);
   }
 
+  const ATOMIC_UPDATE_SETTINGS_SQL = `
+    UPDATE app_settings
+    SET language = COALESCE($1, language),
+        currency_type = COALESCE($2, currency_type),
+        currency_value = COALESCE($3, currency_value),
+        currency_position = COALESCE($4, currency_position),
+        thousand_separator = COALESCE($5, thousand_separator),
+        overlay_position = COALESCE($6, overlay_position),
+        overlay_compact = COALESCE($7, overlay_compact),
+        updated_at = $8
+    WHERE id = 1
+    RETURNING *
+  `;
+
+  async function applyAtomicSettingsUpdate(executor, params, updatedAt) {
+    let res = await executor.query(ATOMIC_UPDATE_SETTINGS_SQL, params);
+    if (res.rows.length === 0) {
+      await executor.query(
+        'INSERT INTO app_settings (id, updated_at) VALUES (1, $1) ON CONFLICT (id) DO NOTHING',
+        [updatedAt],
+      );
+      res = await executor.query(ATOMIC_UPDATE_SETTINGS_SQL, params);
+    }
+    const mapped = mapSettings(res.rows[0]);
+    validateCurrency(mapped.currency);
+    return mapped;
+  }
+
   async function updateSettings(patch, updatedAt = Date.now()) {
-    const current = await getSettings();
-    const next = mergeSettings(current, patch, updatedAt);
-    const res = await pool.query(
-      `UPDATE app_settings
-       SET language = $1,
-           currency_type = $2,
-           currency_value = $3,
-           currency_position = $4,
-           thousand_separator = $5,
-           overlay_position = $6,
-           overlay_compact = $7,
-           updated_at = $8
-       WHERE id = 1
-       RETURNING *`,
-      [
-        next.language,
-        next.currency.type,
-        next.currency.value,
-        next.currency.position,
-        next.currency.thousandSeparator,
-        next.overlay.position,
-        next.overlay.compact,
-        next.updatedAt,
-      ],
-    );
-    return mapSettings(res.rows[0]);
+    const sanitized = validateSettingsPatch(patch);
+    assertInteger('updatedAt', updatedAt, { min: 0 });
+    const params = [
+      sanitized.language ?? null,
+      sanitized.currency?.type ?? null,
+      sanitized.currency?.value ?? null,
+      sanitized.currency?.position ?? null,
+      sanitized.currency?.thousandSeparator ?? null,
+      sanitized.overlay?.position ?? null,
+      sanitized.overlay?.compact ?? null,
+      updatedAt,
+    ];
+
+    if (typeof pool.connect === 'function') {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const updated = await applyAtomicSettingsUpdate(client, params, updatedAt);
+        await client.query('COMMIT');
+        return updated;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+
+    return applyAtomicSettingsUpdate(pool, params, updatedAt);
   }
 
   return {
