@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ConnectorPanel from './ConnectorPanel';
+import { SettingsProvider } from '../../context/SettingsContext';
+import { DEFAULT_SETTINGS } from '../../utils/constants';
 
 function jsonResponse(data, { ok = true, status = 200 } = {}) {
   return { ok, status, json: async () => data };
@@ -41,24 +43,21 @@ function connector(platform, overrides = {}) {
 
 function renderPanel(props = {}) {
   const emitAction = props.emitAction ?? vi.fn().mockResolvedValue({ ok: true });
-  const utils = render(
-    <ConnectorPanel
-      connectors={props.connectors ?? {}}
-      emitAction={emitAction}
-      connected={props.connected ?? true}
-    />,
+  const settings = props.settings ?? DEFAULT_SETTINGS;
+  const build = (next = {}) => (
+    <SettingsProvider initialSettings={next.settings ?? settings}>
+      <ConnectorPanel
+        connectors={next.connectors ?? props.connectors ?? {}}
+        emitAction={next.emitAction ?? emitAction}
+        connected={next.connected ?? props.connected ?? true}
+      />
+    </SettingsProvider>
   );
+  const utils = render(build());
   return {
     ...utils,
     emitAction,
-    rerenderPanel: (next = {}) =>
-      utils.rerender(
-        <ConnectorPanel
-          connectors={next.connectors ?? props.connectors ?? {}}
-          emitAction={next.emitAction ?? emitAction}
-          connected={next.connected ?? props.connected ?? true}
-        />,
-      ),
+    rerenderPanel: (next = {}) => utils.rerender(build(next)),
   };
 }
 
@@ -82,7 +81,7 @@ describe('ConnectorPanel — tampilan awal & status', () => {
   it('menampilkan tiga kartu platform dengan status Disconnected, input kosong, dan toggle nonaktif', async () => {
     renderPanel();
 
-    const panel = screen.getByRole('region', { name: 'Konektor' });
+    const panel = screen.getByRole('region', { name: 'Konektor Platform' });
     expect(panel).toBeInTheDocument();
     expect(screen.getByTestId('connector-summary')).toHaveTextContent('0/3 Connected');
 
@@ -98,15 +97,27 @@ describe('ConnectorPanel — tampilan awal & status', () => {
     expect(screen.getByTestId('connector-status-twitch')).toHaveTextContent('Disconnected');
     expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
 
-    // Petunjuk target YouTube mencakup username/@handle selain Video ID/URL.
     expect(screen.getByLabelText('Target YouTube')).toHaveAttribute(
       'placeholder',
       '@namachannel atau dQw4w9WgXcQ',
     );
     expect(
-      within(card('youtube')).getByText(/Username\/@handle YouTube \(tanpa @ juga bisa\)/),
+      within(card('youtube')).getByText(/Username\/@handle YouTube, Video ID 11 karakter/),
     ).toBeInTheDocument();
 
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/health'));
+  });
+
+  it('mendukung terjemahan Bahasa Inggris melalui SettingsContext', async () => {
+    renderPanel({ settings: { ...DEFAULT_SETTINGS, language: 'en' } });
+    expect(screen.getByRole('region', { name: 'Platform Connectors' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Target YouTube')).toHaveAttribute(
+      'placeholder',
+      '@channelname or dQw4w9WgXcQ',
+    );
+    expect(
+      screen.getByRole('switch', { name: 'Toggle YouTube connector' }),
+    ).toHaveTextContent('Inactive');
     await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/health'));
   });
 
@@ -186,16 +197,15 @@ describe('ConnectorPanel — tampilan awal & status', () => {
 
     const { rerenderPanel } = renderPanel({ connectors: {} });
 
-    await waitFor(() =>
-      expect(screen.getByTestId('connector-status-twitch')).toHaveTextContent('Connected'),
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId('connector-status-twitch')).toHaveTextContent('Connected');
+      expect(screen.getByLabelText('Target TikTok')).toHaveValue('budi_store');
+      expect(screen.getByLabelText('Target Twitch')).toHaveValue('budi_88');
+    });
     expect(screen.getByTestId('connector-status-tiktok')).toHaveTextContent('Error');
     expect(screen.getByTestId('connector-error-tiktok')).toHaveTextContent('User is offline');
-    expect(screen.getByLabelText('Target TikTok')).toHaveValue('budi_store');
-    expect(screen.getByLabelText('Target Twitch')).toHaveValue('budi_88');
     expect(screen.getByTestId('connector-summary')).toHaveTextContent('1/3 Connected');
 
-    // connector:status yang lebih baru mengalahkan snapshot health untuk platform tsb.
     rerenderPanel({
       connectors: {
         twitch: connector('twitch', { enabled: false, status: 'DISCONNECTED' }),
@@ -203,7 +213,6 @@ describe('ConnectorPanel — tampilan awal & status', () => {
     });
     expect(screen.getByTestId('connector-status-twitch')).toHaveTextContent('Disconnected');
     expect(screen.getByTestId('connector-summary')).toHaveTextContent('0/3 Connected');
-    // Platform lain tetap memakai fallback health.
     expect(screen.getByTestId('connector-status-tiktok')).toHaveTextContent('Error');
   });
 
@@ -267,7 +276,6 @@ describe('ConnectorPanel — aksi toggle', () => {
       enabled: true,
     });
 
-    // Saat ack tertunda, toggle & input platform tsb dinonaktifkan.
     expect(switchFor('YouTube')).toBeDisabled();
     expect(switchFor('YouTube')).toHaveTextContent('Memproses…');
     expect(screen.getByLabelText('Target YouTube')).toBeDisabled();
@@ -331,7 +339,6 @@ describe('ConnectorPanel — aksi toggle', () => {
         enabled: false,
       }),
     );
-    // Error dari connector:status tetap tampil sampai status baru datang dari server.
     expect(screen.getByTestId('connector-error-twitch')).toHaveTextContent(
       'Tidak dapat terhubung ke Twitch',
     );
@@ -386,12 +393,10 @@ describe('ConnectorPanel — aksi toggle', () => {
     expect(within(card('tiktok')).queryByRole('alert')).not.toBeInTheDocument();
     expect(within(card('twitch')).queryByRole('alert')).not.toBeInTheDocument();
 
-    // Mengetik ulang di platform lain tidak menghapus error YouTube.
     fireEvent.change(screen.getByLabelText('Target TikTok'), { target: { value: 'budi' } });
     expect(within(card('youtube')).getByRole('alert')).toHaveTextContent(
       'Boom (INTERNAL_ERROR)',
     );
-    // Mengetik di platform yang sama menghapus error lokalnya.
     fireEvent.change(screen.getByLabelText('Target YouTube'), {
       target: { value: 'dQw4w9WgXcQ2' },
     });
@@ -403,12 +408,10 @@ describe('ConnectorPanel — sinkronisasi target dari server', () => {
   it('mengisi input saat targetId remote berubah tanpa menimpa ketikan platform lain', async () => {
     const { rerenderPanel } = renderPanel({ connectors: {} });
 
-    // Host sedang mengetik target TikTok.
     fireEvent.change(screen.getByLabelText('Target TikTok'), {
       target: { value: 'ketikan_host' },
     });
 
-    // connector:status YouTube tiba dengan targetId ter-normalisasi.
     rerenderPanel({
       connectors: {
         youtube: connector('youtube', {
@@ -421,7 +424,6 @@ describe('ConnectorPanel — sinkronisasi target dari server', () => {
     expect(screen.getByLabelText('Target YouTube')).toHaveValue('dQw4w9WgXcQ');
     expect(screen.getByLabelText('Target TikTok')).toHaveValue('ketikan_host');
 
-    // Update status YouTube berikutnya (targetId sama) tidak menimpa ketikan host.
     rerenderPanel({
       connectors: {
         youtube: connector('youtube', {
@@ -434,7 +436,6 @@ describe('ConnectorPanel — sinkronisasi target dari server', () => {
     expect(screen.getByTestId('connector-status-youtube')).toHaveTextContent('Connected');
     expect(screen.getByLabelText('Target TikTok')).toHaveValue('ketikan_host');
 
-    // Target TikTok berubah dari server → input disinkronkan.
     rerenderPanel({
       connectors: {
         youtube: connector('youtube', {
@@ -451,7 +452,6 @@ describe('ConnectorPanel — sinkronisasi target dari server', () => {
     });
     expect(screen.getByLabelText('Target TikTok')).toHaveValue('budi_store');
 
-    // Saat konektor dimatikan (targetId null), input mempertahankan nilai terakhir.
     rerenderPanel({
       connectors: {
         youtube: connector('youtube', { enabled: true, status: 'CONNECTED', targetId: 'dQw4w9WgXcQ' }),

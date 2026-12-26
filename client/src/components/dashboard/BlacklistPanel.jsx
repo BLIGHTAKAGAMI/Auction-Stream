@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import PlatformBadge from '../PlatformBadge';
+import { apiUrl, authHeaders } from '../../config/server';
+import { useSettings } from '../../context/SettingsContext';
 import { ALL_PLATFORMS } from '../../utils/constants';
 import { formatDateTime } from '../../utils/format';
 
@@ -19,7 +21,9 @@ function entryKey(entry) {
  * Daftar tidak diubah lokal: pembaruan datang dari broadcast `blacklist:update`
  * yang dikirim server setelah POST/DELETE (maupun KICK dari dashboard).
  */
-export default function BlacklistPanel({ entries = [] }) {
+export default function BlacklistPanel({ entries = [], hostKey }) {
+  const { t, hostKey: ctxHostKey, language } = useSettings();
+  const effectiveHostKey = hostKey ?? ctxHostKey ?? '';
   const [platform, setPlatform] = useState('youtube');
   const [username, setUsername] = useState('');
   const [reason, setReason] = useState('');
@@ -43,7 +47,7 @@ export default function BlacklistPanel({ entries = [] }) {
 
     const trimmedUsername = username.trim();
     if (!trimmedUsername) {
-      setError('Username wajib diisi.');
+      setError(t('blacklist.usernameRequired'));
       setInfo(null);
       return;
     }
@@ -53,9 +57,12 @@ export default function BlacklistPanel({ entries = [] }) {
     setError(null);
     setInfo(null);
     try {
-      const response = await fetch('/api/blacklist', {
+      const response = await fetch(apiUrl('/api/blacklist'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders(effectiveHostKey),
+        },
         body: JSON.stringify({
           platform,
           username: trimmedUsername,
@@ -65,18 +72,28 @@ export default function BlacklistPanel({ entries = [] }) {
       const data = await response.json().catch(() => null);
       if (!response.ok) {
         if (mountedRef.current) {
-          setError(apiErrorMessage(data, `Gagal menambahkan blacklist (HTTP ${response.status})`));
+          setError(
+            apiErrorMessage(
+              data,
+              language === 'en'
+                ? `Failed to add blacklist entry (HTTP ${response.status})`
+                : `Gagal menambahkan blacklist (HTTP ${response.status})`,
+            ),
+          );
         }
         return;
       }
       if (mountedRef.current) {
         setUsername('');
         setReason('');
-        setInfo('Blacklist ditambahkan.');
+        setInfo(t('blacklist.added'));
       }
     } catch (err) {
       if (mountedRef.current) {
-        setError(err?.message || 'Tidak dapat menghubungi server.');
+        setError(
+          err?.message ||
+            (language === 'en' ? 'Cannot reach server.' : 'Tidak dapat menghubungi server.'),
+        );
       }
     } finally {
       submittingRef.current = false;
@@ -91,21 +108,40 @@ export default function BlacklistPanel({ entries = [] }) {
     setError(null);
     setInfo(null);
     try {
+      const extraHeaders = authHeaders(effectiveHostKey);
+      const options =
+        Object.keys(extraHeaders).length > 0
+          ? { method: 'DELETE', headers: extraHeaders }
+          : { method: 'DELETE' };
       const response = await fetch(
-        `/api/blacklist/${encodeURIComponent(entry.platform)}/${encodeURIComponent(entry.username)}`,
-        { method: 'DELETE' },
+        apiUrl(
+          `/api/blacklist/${encodeURIComponent(entry.platform)}/${encodeURIComponent(entry.username)}`,
+        ),
+        options,
       );
       const data = await response.json().catch(() => null);
       if (!response.ok) {
         if (mountedRef.current) {
-          setError(apiErrorMessage(data, `Gagal menghapus blacklist (HTTP ${response.status})`));
+          setError(
+            apiErrorMessage(
+              data,
+              language === 'en'
+                ? `Failed to remove blacklist entry (HTTP ${response.status})`
+                : `Gagal menghapus blacklist (HTTP ${response.status})`,
+            ),
+          );
         }
         return;
       }
-      if (mountedRef.current) setInfo(`@${entry.username} dihapus dari blacklist.`);
+      if (mountedRef.current) {
+        setInfo(t('blacklist.removed', { username: entry.username }));
+      }
     } catch (err) {
       if (mountedRef.current) {
-        setError(err?.message || 'Tidak dapat menghubungi server.');
+        setError(
+          err?.message ||
+            (language === 'en' ? 'Cannot reach server.' : 'Tidak dapat menghubungi server.'),
+        );
       }
     } finally {
       if (mountedRef.current) setRemovingKey(null);
@@ -116,23 +152,21 @@ export default function BlacklistPanel({ entries = [] }) {
     <section className="panel flex flex-col p-5 sm:p-6" aria-labelledby="blacklist-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className="eyebrow">Moderasi Penawar</p>
+          <p className="eyebrow">{t('blacklist.eyebrow')}</p>
           <h2 id="blacklist-title" className="mt-1 text-lg font-bold text-slate-50">
-            Blacklist
+            {t('blacklist.title')}
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Penawar dalam daftar ini otomatis ditolak saat lelang LIVE.
-          </p>
+          <p className="mt-1 text-sm text-slate-400">{t('blacklist.subtitle')}</p>
         </div>
-        <span className="rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-400">
-          {entries.length} entri
+        <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-slate-400">
+          {t('blacklist.count', { count: entries.length })}
         </span>
       </div>
 
       <form onSubmit={handleAdd} className="mt-5 space-y-3.5">
         <div className="grid gap-3.5 sm:grid-cols-2">
           <label htmlFor="blacklist-platform" className="block">
-            <span className="field-label">Platform</span>
+            <span className="field-label">{t('blacklist.platform')}</span>
             <select
               id="blacklist-platform"
               name="blacklistPlatform"
@@ -154,7 +188,7 @@ export default function BlacklistPanel({ entries = [] }) {
             </select>
           </label>
           <label htmlFor="blacklist-username" className="block">
-            <span className="field-label">Username</span>
+            <span className="field-label">{t('blacklist.username')}</span>
             <input
               id="blacklist-username"
               name="blacklistUsername"
@@ -168,20 +202,24 @@ export default function BlacklistPanel({ entries = [] }) {
           </label>
         </div>
         <label htmlFor="blacklist-reason" className="block">
-          <span className="field-label">Alasan (opsional)</span>
+          <span className="field-label">{t('blacklist.reason')}</span>
           <input
             id="blacklist-reason"
             name="blacklistReason"
             type="text"
             value={reason}
             onChange={(event) => setReason(event.target.value)}
-            placeholder="Contoh: bid iseng / hit and run"
+            placeholder={language === 'en' ? 'Example: hit and run' : 'Contoh: bid iseng / hit and run'}
             className="field-input"
             autoComplete="off"
           />
         </label>
         <button type="submit" className="btn-secondary w-full sm:w-auto" disabled={submitting}>
-          {submitting ? 'Menambahkan…' : 'Tambah ke Blacklist'}
+          {submitting
+            ? language === 'en'
+              ? 'Adding…'
+              : 'Menambahkan…'
+            : t('blacklist.add')}
         </button>
       </form>
 
@@ -204,15 +242,12 @@ export default function BlacklistPanel({ entries = [] }) {
 
       <div className="mt-5 border-t border-white/10 pt-4">
         <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
-          Daftar Blacklist
+          {language === 'en' ? 'Blacklist Entries' : 'Daftar Blacklist'}
         </p>
         <div className="scroll-slim max-h-[300px] space-y-2 overflow-y-auto pr-1">
           {entries.length === 0 ? (
             <div className="rounded-xl border border-dashed border-white/10 bg-white/[0.02] px-4 py-6 text-center">
-              <p className="text-sm font-medium text-slate-300">Blacklist kosong</p>
-              <p className="mt-1 text-xs text-slate-500">
-                Penawar yang di-KICK dari leaderboard akan muncul di sini.
-              </p>
+              <p className="text-sm font-medium text-slate-300">{t('blacklist.empty')}</p>
             </div>
           ) : (
             entries.map((entry) => {
@@ -231,20 +266,28 @@ export default function BlacklistPanel({ entries = [] }) {
                       </span>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-400">
-                      {entry.reason || 'Tanpa alasan'}
+                      {entry.reason || (language === 'en' ? 'No reason' : 'Tanpa alasan')}
                     </p>
                     <p className="mt-1 text-[11px] text-slate-600">
-                      Ditambahkan {formatDateTime(entry.createdAt)}
+                      {language === 'en' ? 'Added' : 'Ditambahkan'} {formatDateTime(entry.createdAt)}
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleRemove(entry)}
                     disabled={removingKey !== null}
-                    aria-label={`Hapus @${entry.username} dari blacklist`}
+                    aria-label={
+                      language === 'en'
+                        ? `Remove @${entry.username} from blacklist`
+                        : `Hapus @${entry.username} dari blacklist`
+                    }
                     className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    {isRemoving ? 'Menghapus…' : 'Hapus'}
+                    {isRemoving
+                      ? language === 'en'
+                        ? 'Removing…'
+                        : 'Menghapus…'
+                      : t('blacklist.remove')}
                   </button>
                 </div>
               );

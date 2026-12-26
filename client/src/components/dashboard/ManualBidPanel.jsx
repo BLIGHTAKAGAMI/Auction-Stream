@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
+import { useSettings } from '../../context/SettingsContext';
 import { AUCTION_STATUS } from '../../utils/constants';
 import { buildManualBidPayload } from '../../utils/auctionForm';
-import { formatRupiah } from '../../utils/format';
+import { formatAmountWithCurrency } from '../../utils/format';
 
 /** Panel Manual Bid Override: host memasukkan bid atas nama penonton (platform manual). */
 export default function ManualBidPanel({
@@ -11,6 +12,7 @@ export default function ManualBidPanel({
   minNextBid,
   binPrice,
 }) {
+  const { t, currency, language } = useSettings();
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
   const [amount, setAmount] = useState('');
@@ -21,6 +23,14 @@ export default function ManualBidPanel({
 
   const isLive = status === AUCTION_STATUS.LIVE;
   const disabled = pending || !connected || !isLive;
+  const currencySuffix =
+    currency?.type === 'text' && typeof currency?.value === 'string' && currency.value.trim()
+      ? ` (${currency.value.trim()})`
+      : '';
+  const minBidText =
+    typeof minNextBid === 'number' ? formatAmountWithCurrency(minNextBid, currency) : null;
+  const binText =
+    typeof binPrice === 'number' ? formatAmountWithCurrency(binPrice, currency) : null;
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -33,7 +43,7 @@ export default function ManualBidPanel({
       return;
     }
     if (!connected) {
-      setError('Tidak terhubung ke server.');
+      setError(t('header.reconnectingAlert'));
       setInfo(null);
       return;
     }
@@ -49,9 +59,12 @@ export default function ManualBidPanel({
         return;
       }
       setAmount('');
-      setInfo('Manual bid berhasil dikirim.');
+      setInfo(t('manual.sentSuccess'));
     } catch (err) {
-      setError(err?.message || 'Gagal mengirim manual bid.');
+      setError(
+        err?.message ||
+          (language === 'en' ? 'Failed to send manual bid.' : 'Gagal mengirim manual bid.'),
+      );
     } finally {
       pendingRef.current = false;
       setPending(false);
@@ -62,49 +75,47 @@ export default function ManualBidPanel({
     <section className="panel p-5 sm:p-6" aria-labelledby="manual-bid-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className="eyebrow">Override Host</p>
+          <p className="eyebrow">{t('manual.eyebrow')}</p>
           <h2 id="manual-bid-title" className="mt-1 text-lg font-bold text-slate-50">
-            Manual Bid
+            {t('manual.title')}
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Catat bid atas nama penonton dengan platform <strong>Manual</strong>.
-          </p>
+          <p className="mt-1 text-sm text-slate-400">{t('manual.subtitle')}</p>
         </div>
         <span
           className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
             isLive
               ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
-              : 'border-slate-500/30 bg-slate-500/10 text-slate-400'
+              : 'border-white/10 bg-white/[0.04] text-slate-400'
           }`}
         >
-          {isLive ? 'Siap menerima bid' : 'Hanya saat LIVE'}
+          {isLive ? t('manual.ready') : t('manual.liveOnly')}
         </span>
       </div>
 
       <form onSubmit={handleSubmit} className="mt-5 space-y-4">
         <div className="grid gap-4 sm:grid-cols-2">
           <label htmlFor="manual-display-name" className="block">
-            <span className="field-label">Nama Penawar</span>
+            <span className="field-label">{t('manual.bidderName')}</span>
             <input
               id="manual-display-name"
               name="manualDisplayName"
               type="text"
               value={displayName}
               onChange={(event) => setDisplayName(event.target.value)}
-              placeholder="Contoh: Budi Santoso"
+              placeholder={t('manual.bidderNamePlaceholder')}
               className="field-input"
               autoComplete="off"
             />
           </label>
           <label htmlFor="manual-username" className="block">
-            <span className="field-label">Username (opsional)</span>
+            <span className="field-label">{t('simulator.username')}</span>
             <input
               id="manual-username"
               name="manualUsername"
               type="text"
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              placeholder="Default: nama lowercase"
+              placeholder={t('manual.usernamePlaceholder')}
               className="field-input"
               autoComplete="off"
             />
@@ -112,7 +123,7 @@ export default function ManualBidPanel({
         </div>
 
         <label htmlFor="manual-amount" className="block">
-          <span className="field-label">Nominal Bid (Rp)</span>
+          <span className="field-label">{`${t('manual.amountLabel')}${currencySuffix}`}</span>
           <input
             id="manual-amount"
             name="manualAmount"
@@ -122,38 +133,36 @@ export default function ManualBidPanel({
             step="1"
             value={amount}
             onChange={(event) => setAmount(event.target.value)}
-            placeholder={
-              typeof minNextBid === 'number' ? String(minNextBid) : 'Contoh: 150000'
-            }
+            placeholder={typeof minNextBid === 'number' ? String(minNextBid) : '150000'}
             className="field-input font-mono"
           />
           <span className="field-hint">
-            {typeof minNextBid === 'number'
-              ? `Minimum bid berikutnya: ${formatRupiah(minNextBid)}.`
-              : 'Minimum bid muncul setelah lelang LIVE.'}{' '}
-            Melewati blacklist &amp; anti-typo; BIN dan anti-snipe tetap berlaku.
+            {minBidText
+              ? t('manual.amountHintMin', { amount: minBidText })
+              : t('manual.amountHintIdle')}{' '}
+            {t('manual.amountHintExtra')}
           </span>
         </label>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button type="submit" className="btn-primary" disabled={disabled}>
-            {pending ? 'Mengirim…' : 'Kirim Manual Bid'}
+            {pending ? t('simulator.sending') : t('manual.submit')}
           </button>
-          {typeof minNextBid === 'number' ? (
+          {minBidText ? (
             <button
               type="button"
               onClick={() => setAmount(String(minNextBid))}
               disabled={pending || !isLive}
               className="btn-ghost"
             >
-              Isi minimum {formatRupiah(minNextBid)}
+              {t('manual.fillMin', { amount: minBidText })}
             </button>
           ) : null}
         </div>
 
-        {typeof binPrice === 'number' ? (
+        {binText ? (
           <p className="text-xs text-slate-500">
-            BIN aktif di {formatRupiah(binPrice)} — nominal ≥ BIN akan langsung SOLD.
+            {t('manual.binNotice', { amount: binText })}
           </p>
         ) : null}
       </form>

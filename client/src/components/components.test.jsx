@@ -1,9 +1,11 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import PlatformBadge from './PlatformBadge';
 import StatusBadge from './StatusBadge';
 import Leaderboard from './Leaderboard';
 import ConfettiEffect, { createConfettiPieces } from './ConfettiEffect';
+import { SettingsProvider } from '../context/SettingsContext';
+import { DEFAULT_SETTINGS } from '../utils/constants';
 
 describe('PlatformBadge', () => {
   it.each([
@@ -32,6 +34,21 @@ describe('StatusBadge', () => {
     expect(screen.getByText('Terjual')).toBeInTheDocument();
     rerender(<StatusBadge status="CANCELLED" />);
     expect(screen.getByText('Dibatalkan')).toBeInTheDocument();
+  });
+
+  it('menerjemahkan label status ke Bahasa Inggris melalui SettingsContext', () => {
+    const { rerender } = render(
+      <SettingsProvider initialSettings={{ ...DEFAULT_SETTINGS, language: 'en' }}>
+        <StatusBadge status="SOLD" />
+      </SettingsProvider>,
+    );
+    expect(screen.getByText('Sold')).toBeInTheDocument();
+    rerender(
+      <SettingsProvider initialSettings={{ ...DEFAULT_SETTINGS, language: 'en' }}>
+        <StatusBadge status="PAUSED" />
+      </SettingsProvider>,
+    );
+    expect(screen.getByText('Paused')).toBeInTheDocument();
   });
 });
 
@@ -63,6 +80,27 @@ describe('Leaderboard', () => {
     expect(onKick).toHaveBeenCalledWith(bidders[0]);
   });
 
+  it('merender nominal dengan CurrencyAmount sesuai mata uang SettingsContext', () => {
+    render(
+      <SettingsProvider
+        initialSettings={{
+          ...DEFAULT_SETTINGS,
+          language: 'en',
+          currency: {
+            type: 'emoji',
+            value: '💎',
+            position: 'suffix',
+            thousandSeparator: ',',
+          },
+        }}
+      >
+        <Leaderboard bidders={bidders} />
+      </SettingsProvider>,
+    );
+    expect(screen.getByText('150,000 💎')).toBeInTheDocument();
+    expect(screen.getByText('140,000 💎')).toBeInTheDocument();
+  });
+
   it('menonaktifkan tombol KICK saat canKick false', () => {
     render(<Leaderboard bidders={bidders} onKick={() => {}} canKick={false} />);
     for (const button of screen.getAllByRole('button', { name: 'Kick' })) {
@@ -70,12 +108,22 @@ describe('Leaderboard', () => {
     }
   });
 
-  it('varian overlay menampilkan baris besar tanpa tombol KICK', () => {
-    render(<Leaderboard bidders={bidders} variant="overlay" onKick={() => {}} canKick />);
+  it('varian overlay menampilkan baris besar tanpa tombol KICK dan menghormati SettingsContext', () => {
+    render(
+      <SettingsProvider
+        initialSettings={{
+          ...DEFAULT_SETTINGS,
+          currency: { type: 'text', value: '$', position: 'prefix', thousandSeparator: ',' },
+        }}
+      >
+        <Leaderboard bidders={bidders} variant="overlay" onKick={() => {}} canKick />
+      </SettingsProvider>,
+    );
     expect(screen.getByTestId('overlay-leaderboard')).toBeInTheDocument();
     expect(screen.getAllByRole('listitem')).toHaveLength(3);
     expect(screen.queryByRole('button', { name: 'Kick' })).not.toBeInTheDocument();
     expect(screen.getByText('@budi')).toBeInTheDocument();
+    expect(screen.getByText('$ 150,000')).toBeInTheDocument();
   });
 
   it('varian overlay menampilkan empty state', () => {

@@ -1,8 +1,10 @@
 import { useRef, useState } from 'react';
+import { useSettings } from '../../context/SettingsContext';
 import { CHAT_PLATFORMS, SIMULATOR_QUICK_MESSAGES } from '../../utils/constants';
 
 /** Panel Simulator Komentar: kirim komentar manual atau acak melalui pipeline chat. */
 export default function SimulatorPanel({ emitAction, connected }) {
+  const { t } = useSettings();
   const [message, setMessage] = useState('');
   const [platform, setPlatform] = useState('');
   const [username, setUsername] = useState('');
@@ -15,7 +17,7 @@ export default function SimulatorPanel({ emitAction, connected }) {
   const send = async (mode, payload) => {
     if (pendingRef.current) return;
     if (!connected) {
-      setError('Tidak terhubung ke server.');
+      setError(t('header.reconnectingAlert'));
       setInfo(null);
       return;
     }
@@ -40,7 +42,7 @@ export default function SimulatorPanel({ emitAction, connected }) {
     event.preventDefault();
     const trimmedMessage = message.trim();
     if (!trimmedMessage) {
-      setError('Teks komentar wajib diisi.');
+      setError(t('simulator.errorEmpty'));
       setInfo(null);
       return;
     }
@@ -53,7 +55,7 @@ export default function SimulatorPanel({ emitAction, connected }) {
     const ok = await send('manual', payload);
     if (ok) {
       setMessage('');
-      setInfo('Komentar manual terkirim ke pipeline lelang.');
+      setInfo(t('simulator.sentManual'));
     }
   };
 
@@ -62,10 +64,9 @@ export default function SimulatorPanel({ emitAction, connected }) {
       SIMULATOR_QUICK_MESSAGES[
         Math.floor(Math.random() * SIMULATOR_QUICK_MESSAGES.length)
       ];
-    // Field lain sengaja tidak dikirim agar server mengacak platform & identitas.
     const ok = await send('random', { message: randomMessage });
     if (ok) {
-      setInfo('Komentar acak terkirim (platform & identitas diacak server).');
+      setInfo(t('simulator.sentRandom'));
     }
   };
 
@@ -75,41 +76,36 @@ export default function SimulatorPanel({ emitAction, connected }) {
     <section className="panel p-5 sm:p-6" aria-labelledby="simulator-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className="eyebrow">Uji Alur Lelang</p>
+          <p className="eyebrow">{t('simulator.eyebrow')}</p>
           <h2 id="simulator-title" className="mt-1 text-lg font-bold text-slate-50">
-            Simulator Komentar
+            {t('simulator.title')}
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Komentar palsu masuk lewat pipeline yang sama dengan chat asli.
-          </p>
+          <p className="mt-1 text-sm text-slate-400">{t('simulator.subtitle')}</p>
         </div>
         <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2.5 py-1 text-[11px] font-semibold text-sky-200">
-          Tanpa konektor
+          {t('simulator.badge')}
         </span>
       </div>
 
       <form onSubmit={handleManualSubmit} className="mt-5 space-y-4">
         <label htmlFor="simulator-message" className="block">
-          <span className="field-label">Komentar</span>
+          <span className="field-label">{t('simulator.messageLabel')}</span>
           <input
             id="simulator-message"
             name="simulatorMessage"
             type="text"
             value={message}
             onChange={(event) => setMessage(event.target.value)}
-            placeholder="Contoh: !bid 150k, 150, BIN, mantap bos"
+            placeholder={t('simulator.messagePlaceholder')}
             className="field-input font-mono"
             autoComplete="off"
           />
-          <span className="field-hint">
-            Format didukung: <code>!bid 50k</code>, <code>50rb</code>, <code>1.5jt</code>,{' '}
-            <code>150</code>, <code>BIN</code>.
-          </span>
+          <span className="field-hint">{t('simulator.messageHint')}</span>
         </label>
 
         <div className="grid gap-4 sm:grid-cols-3">
           <label htmlFor="simulator-platform" className="block">
-            <span className="field-label">Platform</span>
+            <span className="field-label">{t('simulator.platform')}</span>
             <select
               id="simulator-platform"
               name="simulatorPlatform"
@@ -117,7 +113,7 @@ export default function SimulatorPanel({ emitAction, connected }) {
               onChange={(event) => setPlatform(event.target.value)}
               className="field-select"
             >
-              <option value="">Acak</option>
+              <option value="">{t('simulator.randomOption')}</option>
               {CHAT_PLATFORMS.map((item) => (
                 <option key={item} value={item}>
                   {item === 'youtube' ? 'YouTube' : item === 'tiktok' ? 'TikTok' : 'Twitch'}
@@ -126,27 +122,27 @@ export default function SimulatorPanel({ emitAction, connected }) {
             </select>
           </label>
           <label htmlFor="simulator-username" className="block">
-            <span className="field-label">Username (opsional)</span>
+            <span className="field-label">{t('simulator.username')}</span>
             <input
               id="simulator-username"
               name="simulatorUsername"
               type="text"
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              placeholder="Acak bila kosong"
+              placeholder={t('simulator.randomIfEmpty')}
               className="field-input"
               autoComplete="off"
             />
           </label>
           <label htmlFor="simulator-display-name" className="block">
-            <span className="field-label">Nama Tampilan (opsional)</span>
+            <span className="field-label">{t('simulator.displayName')}</span>
             <input
               id="simulator-display-name"
               name="simulatorDisplayName"
               type="text"
               value={displayName}
               onChange={(event) => setDisplayName(event.target.value)}
-              placeholder="Acak bila kosong"
+              placeholder={t('simulator.randomIfEmpty')}
               className="field-input"
               autoComplete="off"
             />
@@ -155,7 +151,7 @@ export default function SimulatorPanel({ emitAction, connected }) {
 
         <div className="flex flex-wrap gap-2.5">
           <button type="submit" className="btn-primary" disabled={busy || !connected}>
-            {pending === 'manual' ? 'Mengirim…' : 'Kirim Komentar'}
+            {pending === 'manual' ? t('simulator.sending') : t('simulator.sendComment')}
           </button>
           <button
             type="button"
@@ -180,7 +176,7 @@ export default function SimulatorPanel({ emitAction, connected }) {
               <circle cx="8.5" cy="15.5" r="1" fill="currentColor" />
               <circle cx="15.5" cy="15.5" r="1" fill="currentColor" />
             </svg>
-            {pending === 'random' ? 'Mengirim…' : 'Kirim Acak'}
+            {pending === 'random' ? t('simulator.sending') : t('simulator.sendRandom')}
           </button>
         </div>
       </form>

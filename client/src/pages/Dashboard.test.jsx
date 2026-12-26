@@ -1,14 +1,26 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Dashboard from './Dashboard';
-import { EMPTY_AUCTION_STATE, SIMULATOR_QUICK_MESSAGES } from '../utils/constants';
+import { SettingsProvider } from '../context/SettingsContext';
+import { HOST_KEY_STORAGE_KEY } from '../config/server';
+import {
+  DEFAULT_SETTINGS,
+  EMPTY_AUCTION_STATE,
+  SIMULATOR_QUICK_MESSAGES,
+} from '../utils/constants';
 
-const mockSocket = vi.hoisted(() => ({ role: null, options: null, result: null }));
+const mockSocket = vi.hoisted(() => ({
+  role: null,
+  options: null,
+  result: null,
+  callCount: 0,
+}));
 
 vi.mock('../hooks/useSocket', () => ({
   default: (role, options) => {
     mockSocket.role = role;
     mockSocket.options = options;
+    mockSocket.callCount += 1;
     return mockSocket.result;
   },
 }));
@@ -51,18 +63,24 @@ function liveState(overrides = {}) {
   });
 }
 
-function setup({
+async function setup({
   state = makeState(),
+  settings = DEFAULT_SETTINGS,
+  initialSettings = DEFAULT_SETTINGS,
+  initialHostKey = '',
   blacklist = [],
   connectors = {},
   connected = true,
+  authError = false,
   emit: emitOption,
 } = {}) {
   const emit = emitOption ?? vi.fn().mockResolvedValue({ ok: true });
   const result = {
     connected,
     connectionError: null,
+    authError,
     state,
+    settings,
     remainingSeconds: state.remainingSeconds ?? 0,
     connectors,
     blacklist,
@@ -70,7 +88,15 @@ function setup({
     clearConnectionError: vi.fn(),
   };
   mockSocket.result = result;
-  const utils = render(<Dashboard />);
+
+  const ui = (currentSettings = initialSettings) => (
+    <SettingsProvider initialSettings={currentSettings} initialHostKey={initialHostKey}>
+      <Dashboard />
+    </SettingsProvider>
+  );
+
+  const utils = render(ui());
+
   const update = (nextState, overrides = {}) => {
     mockSocket.result = {
       ...mockSocket.result,
@@ -81,9 +107,11 @@ function setup({
           ? overrides.remainingSeconds
           : nextState.remainingSeconds ?? 0,
     };
-    utils.rerender(<Dashboard />);
+    utils.rerender(ui(overrides.providerSettings ?? initialSettings));
   };
+
   const handlers = () => mockSocket.options.handlers;
+  await waitFor(() => expect(global.fetch).toHaveBeenCalled());
   return { ...utils, emit, update, handlers };
 }
 
@@ -91,14 +119,24 @@ function region(name) {
   return screen.getByRole('region', { name });
 }
 
+function clickTab(name) {
+  fireEvent.click(screen.getByRole('tab', { name }));
+}
+
 beforeEach(() => {
   mockSocket.role = null;
   mockSocket.options = null;
   mockSocket.result = null;
+  mockSocket.callCount = 0;
+  window.localStorage.clear();
   vi.stubGlobal(
     'fetch',
     vi.fn((url) => {
-      if (String(url).startsWith('/api/auctions/history')) {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: false }));
+      }
+      if (target.startsWith('/api/auctions/history')) {
         return Promise.resolve(jsonResponse([]));
       }
       return Promise.resolve(jsonResponse({ ok: true }));
@@ -108,32 +146,182 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  window.localStorage.clear();
+});
+
+describe('Dashboard — autentikasi host & HostUnlockScreen', () => {
+  it('menampilkan HostUnlockScreen saat /api/auth/status required:true tanpa key lalu membuka dashboard setelah verifikasi', async () => {
+    global.fetch.mockImplementation((url, options = {}) => {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: true }));
+      }
+      if (target.startsWith('/api/auth/verify') && options.method === 'POST') {
+        if (options.headers?.['x-host-key'] === 'rahasia-123') {
+          return Promise.resolve(jsonResponse({ ok: true }));
+        }
+        return Promise.resolve(
+          jsonResponse(
+            { error: { code: 'UNAUTHORIZED', message: 'Host key salah' } },
+            { ok: false, status: 401 },
+          ),
+        );
+      }
+      if (target.startsWith('/api/auctions/history')) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+
+    await setup({ state: liveState() });
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    expect(mockSocket.callCount).toBe(0);
+
+    fireEvent.change(screen.getByLabelText('Host Key'), {
+      target: { value: 'salah' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Buka Dashboard' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Host key salah');
+    expect(mockSocket.callCount).toBe(0);
+
+    fireEvent.change(screen.getByLabelText('Host Key'), {
+      target: { value: 'rahasia-123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Buka Dashboard' }));
+
+    expect(await screen.findByRole('button', { name: 'START' })).toBeInTheDocument();
+    expect(mockSocket.role).toBe('dashboard');
+    expect(mockSocket.options.hostKey).toBe('rahasia-123');
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBe('rahasia-123');
+
+    const lockButton = screen.getByRole('button', { name: /Kunci|Lock/i });
+    fireEvent.click(lockButton);
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it('kembali ke HostUnlockScreen saat socket melaporkan authError', async () => {
+    const { update } = await setup({
+      state: liveState(),
+      initialHostKey: 'expired-key',
+    });
+
+    expect(await screen.findByRole('button', { name: 'START' })).toBeInTheDocument();
+
+    update(liveState(), { authError: true });
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBeNull();
+  });
+});
+
+describe('Dashboard — layout Broadcast Control Room, header, & tabs', () => {
+  it('mempertahankan panel kontrol kiri & timer serta draft AuctionSetupForm saat berpindah tab', async () => {
+    await setup({ state: liveState() });
+
+    expect(await screen.findByTestId('dashboard-timer')).toHaveTextContent('00:42');
+    expect(screen.getByRole('button', { name: 'START' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'PAUSE' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'STOP' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'UNDO BID' })).toBeEnabled();
+
+    clickTab(/Setup Item/i);
+    fireEvent.change(screen.getByLabelText(/Nama Barang/), {
+      target: { value: 'Draft Keyboard Vintage' },
+    });
+
+    clickTab(/Riwayat/i);
+    expect(screen.getByRole('region', { name: 'Riwayat Lelang' })).toBeInTheDocument();
+    expect(screen.getByTestId('dashboard-timer')).toHaveTextContent('00:42');
+    expect(screen.getByRole('button', { name: 'PAUSE' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'STOP' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'UNDO BID' })).toBeEnabled();
+
+    clickTab(/Setup Item/i);
+    expect(screen.getByLabelText(/Nama Barang/)).toHaveValue('Draft Keyboard Vintage');
+  });
+
+  it('toggle bahasa ID | EN di header mengirim settings:update { language: "en" } dan tombol mata uang membuka tab Appearance', async () => {
+    const emit = vi.fn().mockResolvedValue({ ok: true });
+    await setup({ state: liveState(), emit });
+
+    const enButton = await screen.findByRole('button', { name: 'EN' });
+    fireEvent.click(enButton);
+
+    await waitFor(() =>
+      expect(emit).toHaveBeenCalledWith('settings:update', { language: 'en' }),
+    );
+
+    const currencyBtn = screen.getByTestId('header-currency-button');
+    fireEvent.click(currencyBtn);
+
+    expect(screen.getByRole('tab', { name: /Tampilan|Appearance/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(screen.getByRole('heading', { name: /Bahasa, Mata Uang/i })).toBeInTheDocument();
+  });
+
+  it('tombol Salin URL Overlay menyalin origin/overlay dan menampilkan feedback', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    await setup({ state: liveState() });
+    const copyBtn = await screen.findByRole('button', { name: /Salin URL Overlay/i });
+    fireEvent.click(copyBtn);
+
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/overlay`),
+    );
+    expect(await screen.findByText(/URL Overlay Disalin/i)).toBeInTheDocument();
+  });
+
+  it('preview item pada Live Stage menghormati mode image_only dan fallback ke nama saat gambar error', async () => {
+    await setup({
+      state: liveState({
+        itemName: 'Figur Langka',
+        itemDisplayMode: 'image_only',
+        itemImageUrl: 'https://cdn.example.com/item.png',
+      }),
+    });
+
+    const img = await screen.findByRole('img', { name: 'Figur Langka' });
+    expect(img).toHaveAttribute('src', 'https://cdn.example.com/item.png');
+
+    fireEvent.error(img);
+    expect(await screen.findByRole('heading', { name: 'Figur Langka' })).toBeInTheDocument();
+  });
 });
 
 describe('Dashboard — form & kontrol lelang', () => {
   it('memakai role dashboard, menampilkan state IDLE, dan menonaktifkan tombol sesuai status', async () => {
-    setup();
+    await setup();
 
     expect(mockSocket.role).toBe('dashboard');
     const btn = (name) => screen.getByRole('button', { name });
 
-    expect(btn('START')).toBeEnabled();
+    expect(await screen.findByRole('button', { name: 'START' })).toBeEnabled();
     expect(btn('PAUSE')).toBeDisabled();
     expect(btn('RESUME')).toBeDisabled();
     expect(btn('STOP')).toBeDisabled();
     expect(btn('RESET TIMER')).toBeDisabled();
     expect(btn('UNDO BID')).toBeDisabled();
     expect(screen.getByTestId('dashboard-timer')).toHaveTextContent('00:00');
-    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
   });
 
   it('memvalidasi form sebelum START dan menampilkan pesan error tanpa emit', async () => {
-    const { emit } = setup();
+    const { emit } = await setup();
 
-    fireEvent.click(screen.getByRole('button', { name: 'START' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'START' }));
     expect(await screen.findByText('Nama barang wajib diisi')).toBeInTheDocument();
     expect(emit).not.toHaveBeenCalled();
 
+    clickTab(/Setup Item/i);
     fireEvent.change(screen.getByLabelText(/Nama Barang/), {
       target: { value: 'Mechanical Keyboard Custom 65%' },
     });
@@ -146,7 +334,10 @@ describe('Dashboard — form & kontrol lelang', () => {
   });
 
   it('mengirim payload auction:start lengkap termasuk Pengaturan Lanjutan', async () => {
-    const { emit } = setup();
+    const { emit } = await setup();
+
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Setup Item/i);
 
     fireEvent.change(screen.getByLabelText(/Nama Barang/), {
       target: { value: '  Headset Gaming  ' },
@@ -183,6 +374,8 @@ describe('Dashboard — form & kontrol lelang', () => {
     await waitFor(() => expect(emit).toHaveBeenCalledTimes(1));
     expect(emit).toHaveBeenCalledWith('auction:start', {
       itemName: 'Headset Gaming',
+      itemDisplayMode: 'text',
+      itemImageUrl: null,
       openBid: 50000,
       bidIncrement: 5000,
       durationSeconds: 90,
@@ -195,12 +388,26 @@ describe('Dashboard — form & kontrol lelang', () => {
     });
   });
 
+  it('menampilkan kontrol URL dan upload gambar pada AuctionSetupForm saat mode image_text dipilih', async () => {
+    await setup();
+
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Setup Item/i);
+
+    expect(screen.queryByLabelText(/Gambar Barang/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Gambar + Teks' }));
+
+    expect(screen.getByLabelText(/Gambar Barang/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Upload Gambar' })).toBeInTheDocument();
+  });
+
   it('status LIVE mengaktifkan PAUSE/STOP/RESET/UNDO dan menonaktifkan START/RESUME', async () => {
     const emit = vi.fn().mockResolvedValue({ ok: true });
-    setup({ state: liveState(), emit });
+    await setup({ state: liveState(), emit });
     const btn = (name) => screen.getByRole('button', { name });
 
-    expect(btn('START')).toBeDisabled();
+    expect(await screen.findByRole('button', { name: 'START' })).toBeDisabled();
     expect(btn('PAUSE')).toBeEnabled();
     expect(btn('RESUME')).toBeDisabled();
     expect(btn('STOP')).toBeEnabled();
@@ -224,12 +431,12 @@ describe('Dashboard — form & kontrol lelang', () => {
   });
 
   it('status PAUSED & SOLD membatasi tombol sesuai aturan', async () => {
-    const { update } = setup({
+    const { update } = await setup({
       state: liveState({ status: 'PAUSED', remainingSeconds: 30 }),
     });
     const btn = (name) => screen.getByRole('button', { name });
 
-    expect(btn('PAUSE')).toBeDisabled();
+    expect(await screen.findByRole('button', { name: 'PAUSE' })).toBeDisabled();
     expect(btn('RESUME')).toBeEnabled();
     expect(btn('STOP')).toBeEnabled();
     expect(btn('RESET TIMER')).toBeEnabled();
@@ -253,7 +460,7 @@ describe('Dashboard — form & kontrol lelang', () => {
   });
 
   it('menonaktifkan UNDO BID saat LIVE belum ada bid', async () => {
-    setup({
+    await setup({
       state: liveState({
         currentHighestBid: null,
         highestBidder: null,
@@ -261,7 +468,7 @@ describe('Dashboard — form & kontrol lelang', () => {
         minNextBid: 100000,
       }),
     });
-    expect(screen.getByRole('button', { name: 'UNDO BID' })).toBeDisabled();
+    expect(await screen.findByRole('button', { name: 'UNDO BID' })).toBeDisabled();
   });
 
   it('menampilkan pesan error ack saat aksi gagal dan menonaktifkan tombol saat terputus', async () => {
@@ -272,9 +479,9 @@ describe('Dashboard — form & kontrol lelang', () => {
         error: { code: 'INVALID_STATE', message: 'Lelang tidak dapat dijeda' },
       })
       .mockResolvedValue({ ok: true });
-    const { update } = setup({ state: liveState(), emit });
+    const { update } = await setup({ state: liveState(), emit });
 
-    fireEvent.click(screen.getByRole('button', { name: 'PAUSE' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'PAUSE' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Aksi gagal: Jeda lelang');
     expect(alert).toHaveTextContent('Lelang tidak dapat dijeda');
@@ -289,12 +496,12 @@ describe('Dashboard — form & kontrol lelang', () => {
     expect(screen.getByRole('button', { name: 'STOP' })).toBeDisabled();
   });
 
-  it('menandai timer danger saat LIVE di bawah ambang anti-sniping', () => {
-    setup({
+  it('menandai timer danger saat LIVE di bawah ambang anti-sniping', async () => {
+    await setup({
       state: liveState({ remainingSeconds: 8, antiSnipeThresholdSec: 10 }),
       remainingSeconds: 8,
     });
-    const timer = screen.getByTestId('dashboard-timer');
+    const timer = await screen.findByTestId('dashboard-timer');
     expect(timer).toHaveClass('timer-danger');
     expect(screen.getByText('Anti-snipe zone')).toBeInTheDocument();
   });
@@ -302,9 +509,9 @@ describe('Dashboard — form & kontrol lelang', () => {
 
 describe('Dashboard — Live Feed, Simulator, dan Manual Bid', () => {
   it('mencatat bid:accepted & bid:rejected ke Live Feed dengan alasan, lalu reset saat lelang baru', async () => {
-    const { handlers, update } = setup({ state: liveState() });
+    const { handlers, update } = await setup({ state: liveState() });
 
-    expect(screen.getByText('Belum ada aktivitas bid')).toBeInTheDocument();
+    expect(await screen.findByText('Belum ada aktivitas bid')).toBeInTheDocument();
 
     act(() => {
       handlers().onBidAccepted({
@@ -342,17 +549,17 @@ describe('Dashboard — Live Feed, Simulator, dan Manual Bid', () => {
     expect(within(feed).getByText('BID_TOO_LOW')).toBeInTheDocument();
     expect(within(feed).getByText('2 aktivitas')).toBeInTheDocument();
 
-    // Item terbaru (rejected) tampil lebih dulu.
     const articles = within(feed).getAllByRole('article');
     expect(articles[0]).toHaveTextContent('Citra');
 
-    // Lelang baru dengan auctionId berbeda → feed dibersihkan.
     update(liveState({ auctionId: 8, itemName: 'Item Baru' }));
     await waitFor(() => expect(screen.getByText('Belum ada aktivitas bid')).toBeInTheDocument());
   });
 
   it('Simulator mengirim komentar manual dan acak melalui simulator:send', async () => {
-    const { emit } = setup({ state: liveState() });
+    const { emit } = await setup({ state: liveState() });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Simulator/i);
     const simulator = region('Simulator Komentar');
 
     fireEvent.click(within(simulator).getByRole('button', { name: 'Kirim Komentar' }));
@@ -401,7 +608,9 @@ describe('Dashboard — Live Feed, Simulator, dan Manual Bid', () => {
       ok: false,
       error: { code: 'INVALID_PAYLOAD', message: 'Komentar tidak valid' },
     });
-    setup({ emit, state: liveState() });
+    await setup({ emit, state: liveState() });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Simulator/i);
     const simulator = region('Simulator Komentar');
 
     fireEvent.change(within(simulator).getByLabelText(/^Komentar/), {
@@ -415,7 +624,9 @@ describe('Dashboard — Live Feed, Simulator, dan Manual Bid', () => {
 
   it('Manual Bid hanya aktif saat LIVE dan mengirim payload tervalidasi', async () => {
     const emit = vi.fn().mockResolvedValue({ ok: true });
-    const { update } = setup({ state: liveState(), emit });
+    const { update } = await setup({ state: liveState(), emit });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Simulator/i);
     let panel = region('Manual Bid');
 
     expect(within(panel).getByRole('button', { name: 'Kirim Manual Bid' })).toBeEnabled();
@@ -460,8 +671,8 @@ describe('Dashboard — Live Feed, Simulator, dan Manual Bid', () => {
 describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
   it('KICK membuka modal konfirmasi lalu mengirim auction:kick_bidder', async () => {
     const emit = vi.fn().mockResolvedValue({ ok: true });
-    setup({ state: liveState(), emit });
-    const leaderboard = region('Leaderboard');
+    await setup({ state: liveState(), emit });
+    const leaderboard = await screen.findByRole('region', { name: 'Leaderboard' });
 
     const kickButtons = within(leaderboard).getAllByRole('button', { name: 'Kick' });
     expect(kickButtons).toHaveLength(2);
@@ -475,7 +686,7 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
     fireEvent.change(within(dialog).getByLabelText('Alasan (opsional)'), {
       target: { value: ' hit and run ' },
     });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'KICK & Blacklist' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Konfirmasi Kick' }));
 
     await waitFor(() =>
       expect(emit).toHaveBeenCalledWith('auction:kick_bidder', {
@@ -492,11 +703,16 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
       ok: false,
       error: { code: 'BIDDER_NOT_FOUND', message: 'Penawar tidak ditemukan' },
     });
-    setup({ state: liveState(), emit });
+    await setup({ state: liveState(), emit });
 
-    fireEvent.click(within(region('Leaderboard')).getAllByRole('button', { name: 'Kick' })[0]);
+    fireEvent.click(
+      within(await screen.findByRole('region', { name: 'Leaderboard' })).getAllByRole(
+        'button',
+        { name: 'Kick' },
+      )[0],
+    );
     const dialog = screen.getByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'KICK & Blacklist' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Konfirmasi Kick' }));
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       'Penawar tidak ditemukan (BIDDER_NOT_FOUND)',
@@ -508,16 +724,18 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
     });
   });
 
-  it('KICK nonaktif saat lelang IDLE', () => {
-    setup({ state: makeState({ status: 'IDLE', topBidders: [] }) });
-    expect(screen.getByText('Belum ada penawar')).toBeInTheDocument();
+  it('KICK nonaktif saat lelang IDLE', async () => {
+    await setup({ state: makeState({ status: 'IDLE', topBidders: [] }) });
+    expect(await screen.findByText('Belum ada penawar')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Kick' })).not.toBeInTheDocument();
   });
 
-  it('menampilkan blacklist dari snapshot dan menambah via REST POST', async () => {
+  it('menampilkan blacklist dari snapshot dan menambah via REST POST dengan x-host-key saat hostKey tersedia', async () => {
     global.fetch.mockImplementation((url, options = {}) => {
-      if (String(url).startsWith('/api/auctions/history')) return Promise.resolve(jsonResponse([]));
-      if (url === '/api/blacklist' && options.method === 'POST') {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) return Promise.resolve(jsonResponse({ required: false }));
+      if (target.startsWith('/api/auctions/history')) return Promise.resolve(jsonResponse([]));
+      if (target === '/api/blacklist' && options.method === 'POST') {
         return Promise.resolve(
           jsonResponse({ id: 2, platform: 'youtube', username: 'spam', reason: 'spam' }, { status: 201 }),
         );
@@ -525,12 +743,15 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
       return Promise.resolve(jsonResponse({ ok: true }));
     });
 
-    setup({
+    await setup({
       state: liveState(),
+      initialHostKey: 'secret-host-key',
       blacklist: [
         { id: 1, platform: 'tiktok', username: 'budi', reason: 'iseng', createdAt: 1000 },
       ],
     });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Riwayat/i);
     const panel = region('Blacklist');
     expect(within(panel).getByText('@budi')).toBeInTheDocument();
     expect(within(panel).getByText('iseng')).toBeInTheDocument();
@@ -546,7 +767,10 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
     await waitFor(() =>
       expect(global.fetch).toHaveBeenCalledWith('/api/blacklist', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-host-key': 'secret-host-key',
+        },
         body: JSON.stringify({ platform: 'youtube', username: 'spam', reason: 'spam' }),
       }),
     );
@@ -554,10 +778,12 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
     expect(within(panel).getByLabelText('Username')).toHaveValue('');
   });
 
-  it('menghapus blacklist via REST DELETE dan menampilkan error server', async () => {
+  it('menghapus blacklist via REST DELETE (mengirim x-host-key bila ada) dan menampilkan error server', async () => {
     global.fetch.mockImplementation((url, options = {}) => {
-      if (String(url).startsWith('/api/auctions/history')) return Promise.resolve(jsonResponse([]));
-      if (String(url).startsWith('/api/blacklist/tiktok/budi')) {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) return Promise.resolve(jsonResponse({ required: false }));
+      if (target.startsWith('/api/auctions/history')) return Promise.resolve(jsonResponse([]));
+      if (target.startsWith('/api/blacklist/tiktok/budi')) {
         if (options.method === 'DELETE') return Promise.resolve(jsonResponse({ ok: true }));
       }
       if (options.method === 'POST') {
@@ -571,18 +797,22 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
       return Promise.resolve(jsonResponse({ ok: true }));
     });
 
-    setup({
+    await setup({
       state: liveState(),
+      initialHostKey: 'secret-host-key',
       blacklist: [
         { id: 1, platform: 'tiktok', username: 'budi', reason: null, createdAt: 1000 },
       ],
     });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Riwayat/i);
     const panel = region('Blacklist');
 
     fireEvent.click(within(panel).getByRole('button', { name: 'Hapus @budi dari blacklist' }));
     await waitFor(() =>
       expect(global.fetch).toHaveBeenCalledWith('/api/blacklist/tiktok/budi', {
         method: 'DELETE',
+        headers: { 'x-host-key': 'secret-host-key' },
       }),
     );
     expect(await within(panel).findByRole('status')).toHaveTextContent(
@@ -596,23 +826,42 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
     );
   });
 
-  it('memuat riwayat lelang dan menyediakan tautan Export CSV', async () => {
+  it('memuat riwayat lelang dengan mata uang per-baris meskipun mata uang global berubah dan Export CSV membawa hostKey', async () => {
     global.fetch.mockImplementation((url) => {
-      if (String(url).startsWith('/api/auctions/history')) {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) return Promise.resolve(jsonResponse({ required: false }));
+      if (target.startsWith('/api/auctions/history')) {
         return Promise.resolve(
           jsonResponse([
             {
               id: 5,
               itemName: 'Action Figure Rare',
+              itemImageUrl: '/uploads/item/figure.png',
               status: 'SOLD',
               winnerUsername: 'budi',
               winnerDisplayName: 'Budi Santoso',
               winnerPlatform: 'tiktok',
               openBid: 100000,
               finalPrice: 350000,
+              currency: { type: 'text', value: 'Rp', position: 'prefix', thousandSeparator: '.' },
               endReason: 'BIN',
               startedAt: new Date(2026, 11, 23, 20, 0).getTime(),
               endedAt: new Date(2026, 11, 23, 20, 5).getTime(),
+            },
+            {
+              id: 6,
+              itemName: 'Mechanical Keycap',
+              itemImageUrl: null,
+              status: 'SOLD',
+              winnerUsername: 'alex',
+              winnerDisplayName: 'Alex US',
+              winnerPlatform: 'twitch',
+              openBid: 50,
+              finalPrice: 120,
+              currency: { type: 'text', value: '$', position: 'prefix', thousandSeparator: ',' },
+              endReason: 'TIMER',
+              startedAt: new Date(2026, 11, 23, 21, 0).getTime(),
+              endedAt: new Date(2026, 11, 23, 21, 5).getTime(),
             },
           ]),
         );
@@ -620,30 +869,55 @@ describe('Dashboard — Leaderboard KICK, Blacklist, dan Riwayat', () => {
       return Promise.resolve(jsonResponse({ ok: true }));
     });
 
-    setup({ state: makeState({ status: 'IDLE' }) });
+    const diamondSettings = {
+      ...DEFAULT_SETTINGS,
+      currency: { type: 'emoji', value: '💎', position: 'suffix', thousandSeparator: ',' },
+    };
+
+    await setup({
+      state: makeState({ status: 'IDLE' }),
+      settings: diamondSettings,
+      initialSettings: diamondSettings,
+      initialHostKey: 'key 123',
+    });
+
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Riwayat/i);
 
     expect(await screen.findByText('Action Figure Rare')).toBeInTheDocument();
     const panel = region('Riwayat Lelang');
+    expect(within(panel).getByText('Rp 100.000')).toBeInTheDocument();
     expect(within(panel).getByText('Rp 350.000')).toBeInTheDocument();
+    expect(within(panel).getByText('$ 50')).toBeInTheDocument();
+    expect(within(panel).getByText('$ 120')).toBeInTheDocument();
+    expect(within(panel).queryByText(/💎/)).not.toBeInTheDocument();
     expect(within(panel).getByText('Beli langsung (BIN)')).toBeInTheDocument();
     expect(within(panel).getByText('Budi Santoso')).toBeInTheDocument();
-    expect(global.fetch).toHaveBeenCalledWith('/api/auctions/history?limit=50&offset=0');
+    expect(global.fetch).toHaveBeenCalledWith(
+      '/api/auctions/history?limit=50&offset=0',
+      { headers: { 'x-host-key': 'key 123' } },
+    );
 
     const exportLink = within(panel).getByRole('link', { name: /Export/ });
-    expect(exportLink).toHaveAttribute('href', '/api/auctions/export');
+    expect(exportLink).toHaveAttribute('href', '/api/auctions/export?hostKey=key%20123');
     expect(exportLink).toHaveAttribute('download');
   });
 
   it('menampilkan error saat riwayat gagal dimuat', async () => {
-    global.fetch.mockImplementation(() =>
-      Promise.resolve(
+    global.fetch.mockImplementation((url) => {
+      if (String(url).startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: false }));
+      }
+      return Promise.resolve(
         jsonResponse(
           { error: { code: 'INTERNAL_ERROR', message: 'Database sibuk' } },
           { ok: false, status: 500 },
         ),
-      ),
-    );
-    setup({ state: makeState({ status: 'IDLE' }) });
+      );
+    });
+    await setup({ state: makeState({ status: 'IDLE' }) });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Riwayat/i);
 
     const panel = region('Riwayat Lelang');
     expect(await within(panel).findByRole('alert')).toHaveTextContent('Database sibuk');
@@ -669,9 +943,11 @@ describe('Dashboard - Panel Konektor', () => {
         error: 'Koneksi Twitch terputus',
       },
     };
-    setup({ emit, connectors });
+    await setup({ emit, connectors });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Konektor/i);
 
-    const panel = region('Konektor');
+    const panel = region('Konektor Platform');
     expect(within(panel).getByTestId('connector-status-youtube')).toHaveTextContent('Connected');
     expect(within(panel).getByTestId('connector-status-tiktok')).toHaveTextContent('Disconnected');
     expect(within(panel).getByTestId('connector-error-twitch')).toHaveTextContent(
@@ -680,7 +956,6 @@ describe('Dashboard - Panel Konektor', () => {
     expect(within(panel).getByLabelText('Target YouTube')).toHaveValue('dQw4w9WgXcQ');
     expect(within(panel).getByTestId('connector-summary')).toHaveTextContent('1/3 Connected');
 
-    // Nyalakan konektor TikTok dengan target yang diketik host.
     fireEvent.change(within(panel).getByLabelText('Target TikTok'), {
       target: { value: '  budi_store  ' },
     });
@@ -693,7 +968,6 @@ describe('Dashboard - Panel Konektor', () => {
       }),
     );
 
-    // Matikan konektor YouTube yang sedang Connected.
     fireEvent.click(within(panel).getByRole('switch', { name: 'Toggle konektor YouTube' }));
     await waitFor(() =>
       expect(emit).toHaveBeenCalledWith('connector:toggle', {
@@ -702,13 +976,14 @@ describe('Dashboard - Panel Konektor', () => {
       }),
     );
 
-    // Panel tidak mengganggu aksi lelang lain di dashboard.
     expect(within(region('Leaderboard')).getByText('Leaderboard')).toBeInTheDocument();
   });
 
-  it('menonaktifkan toggle Konektor saat socket dashboard terputus', () => {
-    setup({ connected: false });
-    const panel = region('Konektor');
+  it('menonaktifkan toggle Konektor saat socket dashboard terputus', async () => {
+    await setup({ connected: false });
+    await screen.findByRole('button', { name: 'START' });
+    clickTab(/Konektor/i);
+    const panel = region('Konektor Platform');
     for (const platform of ['YouTube', 'TikTok', 'Twitch']) {
       expect(
         within(panel).getByRole('switch', { name: `Toggle konektor ${platform}` }),

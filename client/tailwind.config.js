@@ -5,11 +5,11 @@ export default {
     extend: {
       colors: {
         ink: {
-          950: '#070b14',
-          900: '#0b1220',
-          850: '#101a2d',
-          800: '#14213a',
-          700: '#1d2f4f',
+          950: '#090C12',
+          900: '#101520',
+          850: '#141B29',
+          800: '#192233',
+          700: '#243047',
         },
         gold: {
           300: '#ffe08a',
@@ -23,8 +23,8 @@ export default {
         mono: ['JetBrains Mono', 'Cascadia Code', 'Consolas', 'monospace'],
       },
       boxShadow: {
-        panel: '0 18px 48px -22px rgba(0, 0, 0, 0.85)',
-        gold: '0 0 28px -6px rgba(244, 183, 64, 0.55)',
+        panel: '0 16px 40px -24px rgba(0, 0, 0, 0.85)',
+        gold: '0 0 24px -6px rgba(244, 183, 64, 0.45)',
       },
     },
   },

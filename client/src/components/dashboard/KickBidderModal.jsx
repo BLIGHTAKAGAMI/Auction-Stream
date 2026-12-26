@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import PlatformBadge from '../PlatformBadge';
-import { formatRupiah } from '../../utils/format';
+import CurrencyAmount from '../CurrencyAmount';
+import { useSettings } from '../../context/SettingsContext';
 
 /**
  * Modal konfirmasi KICK: blacklist penawar dan batalkan seluruh bid-nya
  * di lelang aktif. `onConfirm(payload)` mengembalikan ack `{ ok, error? }`.
  */
 export default function KickBidderModal({ target, onClose, onConfirm }) {
+  const { t, language } = useSettings();
   const [reason, setReason] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(null);
@@ -14,7 +16,6 @@ export default function KickBidderModal({ target, onClose, onConfirm }) {
   const reasonInputRef = useRef(null);
   const targetKey = target ? `${target.platform}:${target.username}` : null;
 
-  // Reset form hanya saat target kick berubah, bukan setiap snapshot state baru.
   useEffect(() => {
     setReason('');
     setError(null);
@@ -57,13 +58,13 @@ export default function KickBidderModal({ target, onClose, onConfirm }) {
         setError(
           response && response.error
             ? `${response.error.message} (${response.error.code})`
-            : 'Gagal melakukan KICK.',
+            : t('kick.failed'),
         );
         return;
       }
       onClose();
     } catch (err) {
-      setError(err?.message || 'Gagal melakukan KICK.');
+      setError(err?.message || t('kick.failed'));
     } finally {
       pendingRef.current = false;
       setPending(false);
@@ -84,16 +85,16 @@ export default function KickBidderModal({ target, onClose, onConfirm }) {
       >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <p className="eyebrow text-rose-300">Konfirmasi Kick</p>
+            <p className="eyebrow text-rose-300">{t('kick.eyebrow')}</p>
             <h2 id="kick-modal-title" className="mt-1 text-lg font-bold text-slate-50">
-              Blacklist &amp; batalkan bid?
+              {t('kick.title')}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={pending}
-            aria-label="Tutup dialog kick"
+            aria-label={t('kick.closeLabel')}
             className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-slate-100 disabled:opacity-40"
           >
             <svg
@@ -116,20 +117,19 @@ export default function KickBidderModal({ target, onClose, onConfirm }) {
             <span className="font-semibold text-slate-100">{target.displayName}</span>
             <span className="text-xs text-slate-500">@{target.username}</span>
           </div>
-          <p className="mt-2 font-mono text-sm font-bold text-gold-300">
-            {formatRupiah(target.amount)}
+          <p className="mt-2">
+            <CurrencyAmount
+              amount={target.amount}
+              className="font-mono text-sm font-bold text-gold-300"
+            />
           </p>
         </div>
 
-        <p className="mt-4 text-sm leading-relaxed text-slate-400">
-          Penawar akan ditambahkan ke <strong className="text-slate-200">blacklist</strong> dan{' '}
-          <strong className="text-slate-200">semua bid-nya</strong> di lelang aktif dibatalkan.
-          Jika ia pemenang SOLD, pemenang berpindah ke penawar tertinggi berikutnya.
-        </p>
+        <p className="mt-4 text-sm leading-relaxed text-slate-400">{t('kick.description')}</p>
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
           <label htmlFor="kick-reason" className="block">
-            <span className="field-label">Alasan (opsional)</span>
+            <span className="field-label">{t('kick.reasonLabel')}</span>
             <input
               ref={reasonInputRef}
               id="kick-reason"
@@ -137,7 +137,7 @@ export default function KickBidderModal({ target, onClose, onConfirm }) {
               type="text"
               value={reason}
               onChange={(event) => setReason(event.target.value)}
-              placeholder="Contoh: hit and run"
+              placeholder={t('kick.reasonPlaceholder')}
               className="field-input"
               autoComplete="off"
             />
@@ -154,14 +154,18 @@ export default function KickBidderModal({ target, onClose, onConfirm }) {
 
           <div className="flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
             <button type="button" onClick={onClose} disabled={pending} className="btn-secondary">
-              Batal
+              {t('common.cancel')}
             </button>
             <button
               type="submit"
               disabled={pending}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/50 bg-rose-500/20 px-4 py-2.5 text-sm font-bold text-rose-100 transition hover:bg-rose-500/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {pending ? 'Memproses…' : 'KICK & Blacklist'}
+              {pending
+                ? language === 'en'
+                  ? 'Processing…'
+                  : 'Memproses…'
+                : t('kick.confirm')}
             </button>
           </div>
         </form>

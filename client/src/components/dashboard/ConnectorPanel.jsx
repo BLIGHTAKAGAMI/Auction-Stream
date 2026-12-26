@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import PlatformBadge from '../PlatformBadge';
+import { apiUrl } from '../../config/server';
+import { useSettings } from '../../context/SettingsContext';
 import { CONNECTOR_PLATFORMS } from '../../utils/constants';
-import { getConnectorStatusLabel, getPlatformLabel } from '../../utils/format';
+import { getPlatformLabel } from '../../utils/format';
 
 const CONNECTOR_STATUS_VALUES = new Set([
   'CONNECTED',
@@ -20,27 +22,12 @@ const STATUS_STYLES = Object.freeze({
     dot: 'animate-pulse bg-sky-400',
   },
   DISCONNECTED: {
-    chip: 'border-white/10 bg-white/5 text-slate-400',
+    chip: 'border-white/10 bg-white/[0.04] text-slate-400',
     dot: 'bg-slate-500',
   },
   ERROR: {
     chip: 'border-rose-500/40 bg-rose-500/10 text-rose-200',
     dot: 'bg-rose-400',
-  },
-});
-
-const PLATFORM_HINTS = Object.freeze({
-  youtube: {
-    placeholder: '@namachannel atau dQw4w9WgXcQ',
-    hint: 'Username/@handle YouTube (tanpa @ juga bisa), Video ID 11 karakter, atau URL live.',
-  },
-  tiktok: {
-    placeholder: 'budi_santoso',
-    hint: 'Username TikTok tanpa @.',
-  },
-  twitch: {
-    placeholder: 'budi_88',
-    hint: 'Nama channel Twitch tanpa # (mode baca anonim).',
   },
 });
 
@@ -90,6 +77,7 @@ function buildStatuses(connectors, health) {
  * `/api/health` dipakai sebagai snapshot cadangan saat socket tersambung.
  */
 export default function ConnectorPanel({ connectors = {}, emitAction, connected = false }) {
+  const { t, language } = useSettings();
   const [health, setHealth] = useState(null);
   const [targets, setTargets] = useState(() => initialTargets(connectors));
   const [pending, setPending] = useState({});
@@ -115,7 +103,7 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
 
   const loadHealth = useCallback(async () => {
     try {
-      const response = await fetch('/api/health');
+      const response = await fetch(apiUrl('/api/health'));
       if (!response || !response.ok) return;
       const data = await response.json().catch(() => null);
       const snapshot = data?.connectors;
@@ -126,14 +114,11 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
     }
   }, []);
 
-  // Ambil snapshot health saat socket tersambung (termasuk setelah reconnect).
   useEffect(() => {
     if (!connected) return;
     void loadHealth();
   }, [connected, loadHealth]);
 
-  // Sinkronkan input target hanya saat targetId remote untuk platform itu berubah,
-  // agar ketikan host tidak tertimpa oleh update status platform lain.
   useEffect(() => {
     setTargets((previous) => {
       let changed = false;
@@ -169,7 +154,10 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
     if (!turningOff && trimmedTarget === '') {
       setErrors((previous) => ({
         ...previous,
-        [platform]: `Target ${label} wajib diisi sebelum mengaktifkan konektor.`,
+        [platform]:
+          language === 'en'
+            ? `${label} target is required before enabling the connector.`
+            : `Target ${label} wajib diisi sebelum mengaktifkan konektor.`,
       }));
       return;
     }
@@ -184,7 +172,11 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
       if (!mountedRef.current) return;
       if (!response || response.ok !== true) {
         const code = response?.error?.code;
-        const message = response?.error?.message || 'Gagal mengubah status konektor';
+        const message =
+          response?.error?.message ||
+          (language === 'en'
+            ? 'Failed to update connector status'
+            : 'Gagal mengubah status konektor');
         setErrors((previous) => ({
           ...previous,
           [platform]: code ? `${message} (${code})` : message,
@@ -194,7 +186,11 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
       if (mountedRef.current) {
         setErrors((previous) => ({
           ...previous,
-          [platform]: error?.message || 'Gagal mengirim permintaan konektor.',
+          [platform]:
+            error?.message ||
+            (language === 'en'
+              ? 'Failed to send connector request.'
+              : 'Gagal mengirim permintaan konektor.'),
         }));
       }
     } finally {
@@ -208,34 +204,50 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
     (platform) => statuses[platform].status === 'CONNECTED',
   ).length;
 
+  const platformHint = (platform) => {
+    if (platform === 'youtube') {
+      return {
+        placeholder: t('connectors.youtubePlaceholder'),
+        hint: t('connectors.youtubeHint'),
+      };
+    }
+    if (platform === 'tiktok') {
+      return {
+        placeholder: t('connectors.tiktokPlaceholder'),
+        hint: t('connectors.tiktokHint'),
+      };
+    }
+    return {
+      placeholder: t('connectors.twitchPlaceholder'),
+      hint: t('connectors.twitchHint'),
+    };
+  };
+
   return (
     <section className="panel p-5 sm:p-6" aria-labelledby="connectors-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className="eyebrow">Sumber Chat Live</p>
+          <p className="eyebrow">{t('connectors.eyebrow')}</p>
           <h2 id="connectors-title" className="mt-1 text-lg font-bold text-slate-50">
-            Konektor
+            {t('connectors.title')}
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Masukkan target tiap platform lalu nyalakan toggle. Status dan pesan error tampil
-            otomatis dari server.
-          </p>
+          <p className="mt-1 text-sm text-slate-400">{t('connectors.subtitle')}</p>
         </div>
         <span
           data-testid="connector-summary"
-          className="rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-400"
+          className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-slate-400"
         >
           {activeCount}/{CONNECTOR_PLATFORMS.length} Connected
         </span>
       </div>
 
-      <div className="mt-5 grid gap-3.5 lg:grid-cols-3">
+      <div className="mt-5 grid gap-3.5 md:grid-cols-3">
         {CONNECTOR_PLATFORMS.map((platform) => {
           const label = getPlatformLabel(platform);
           const status = statuses[platform];
-          const statusLabel = getConnectorStatusLabel(status.status);
+          const statusLabel = t(`connectorStatus.${status.status}`);
           const style = STATUS_STYLES[status.status] ?? STATUS_STYLES.DISCONNECTED;
-          const hint = PLATFORM_HINTS[platform] ?? { placeholder: '', hint: '' };
+          const hint = platformHint(platform);
           const isPending = Boolean(pending[platform]);
           const errorMessage =
             errors[platform] ?? (status.error ? status.error : null);
@@ -245,7 +257,7 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
             <div
               key={platform}
               data-testid={`connector-card-${platform}`}
-              className="rounded-2xl border border-white/10 bg-white/[0.03] p-4"
+              className="rounded-2xl border border-white/10 bg-ink-950/55 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <PlatformBadge platform={platform} size="sm" />
@@ -263,7 +275,7 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
               </div>
 
               <label htmlFor={`connector-target-${platform}`} className="mt-3.5 block">
-                <span className="field-label">Target {label}</span>
+                <span className="field-label">{t('connectors.targetLabel')}</span>
                 <input
                   id={`connector-target-${platform}`}
                   name={`connectorTarget-${platform}`}
@@ -282,7 +294,8 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
 
               {enabled && status.targetId ? (
                 <p className="mt-2 truncate font-mono text-[11px] text-slate-500">
-                  Target aktif: <span className="text-slate-300">{status.targetId}</span>
+                  {language === 'en' ? 'Active target:' : 'Target aktif:'}{' '}
+                  <span className="text-slate-300">{status.targetId}</span>
                 </p>
               ) : null}
 
@@ -291,15 +304,19 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
                   type="button"
                   role="switch"
                   aria-checked={enabled}
-                  aria-label={`Toggle konektor ${label}`}
+                  aria-label={
+                    language === 'en'
+                      ? `Toggle ${label} connector`
+                      : `Toggle konektor ${label}`
+                  }
                   onClick={() => handleToggle(platform)}
                   disabled={!connected || isPending}
                   title={
                     !connected
-                      ? 'Tidak terhubung ke server'
+                      ? t('header.reconnectingAlert')
                       : enabled
-                        ? `Matikan konektor ${label}`
-                        : `Nyalakan konektor ${label}`
+                        ? t('connectors.disconnect')
+                        : t('connectors.connect')
                   }
                   className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/70 disabled:cursor-not-allowed disabled:opacity-50 ${
                     enabled
@@ -319,13 +336,21 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
                       }`}
                     />
                   </span>
-                  {isPending ? 'Memproses…' : enabled ? 'Aktif' : 'Nonaktif'}
+                  {isPending
+                    ? language === 'en'
+                      ? 'Processing…'
+                      : 'Memproses…'
+                    : enabled
+                      ? t('common.active')
+                      : t('common.inactive')}
                 </button>
                 {status.status === 'CONNECTING' ? (
-                  <span className="text-[11px] text-sky-300/80">Menyambung…</span>
+                  <span className="text-[11px] text-sky-300/80">{t('header.connecting')}</span>
                 ) : null}
                 {status.status === 'ERROR' ? (
-                  <span className="text-[11px] font-semibold text-rose-300">Gagal terhubung</span>
+                  <span className="text-[11px] font-semibold text-rose-300">
+                    {t('connectorStatus.ERROR')}
+                  </span>
                 ) : null}
               </div>
 
@@ -344,9 +369,19 @@ export default function ConnectorPanel({ connectors = {}, emitAction, connected 
       </div>
 
       <p className="mt-4 text-xs leading-relaxed text-slate-500">
-        Kredensial Twitch bersifat opsional melalui env <code>TWITCH_USERNAME</code> dan{' '}
-        <code>TWITCH_OAUTH</code>; tanpa itu konektor membaca chat secara anonim. Saat gagal,
-        konektor mencoba menyambung ulang otomatis dengan backoff.
+        {language === 'en' ? (
+          <>
+            Twitch credentials are optional via <code>TWITCH_USERNAME</code> and{' '}
+            <code>TWITCH_OAUTH</code>; without them chat is read anonymously. Connectors retry
+            automatically with backoff on failure.
+          </>
+        ) : (
+          <>
+            Kredensial Twitch bersifat opsional melalui env <code>TWITCH_USERNAME</code> dan{' '}
+            <code>TWITCH_OAUTH</code>; tanpa itu konektor membaca chat secara anonim. Saat
+            gagal, konektor mencoba menyambung ulang otomatis dengan backoff.
+          </>
+        )}
       </p>
     </section>
   );

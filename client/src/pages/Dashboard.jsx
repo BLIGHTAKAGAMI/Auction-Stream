@@ -1,20 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import useSocket from '../hooks/useSocket';
 import {
+  apiUrl,
+  authHeaders,
+  getStoredHostKey,
+  resolveMediaUrl,
+  setStoredHostKey,
+} from '../config/server';
+import { useSettings } from '../context/SettingsContext';
+import {
   AUCTION_STATUS,
+  DEFAULT_CURRENCY,
+  DEFAULT_SETTINGS,
   isActiveStatus,
   isKickableStatus,
   isUndoableStatus,
 } from '../utils/constants';
-import {
-  buildStartPayload,
-  DEFAULT_AUCTION_FORM,
-} from '../utils/auctionForm';
-import { formatRupiah, formatTimer } from '../utils/format';
+import { buildStartPayload, DEFAULT_AUCTION_FORM } from '../utils/auctionForm';
+import { formatAmountWithCurrency, formatTimer } from '../utils/format';
 import StatusBadge from '../components/StatusBadge';
 import PlatformBadge from '../components/PlatformBadge';
+import CurrencyAmount from '../components/CurrencyAmount';
 import Leaderboard from '../components/Leaderboard';
+import HostUnlockScreen from '../components/dashboard/HostUnlockScreen';
 import AuctionSetupForm from '../components/dashboard/AuctionSetupForm';
+import AppearancePanel from '../components/dashboard/AppearancePanel';
 import SimulatorPanel from '../components/dashboard/SimulatorPanel';
 import ManualBidPanel from '../components/dashboard/ManualBidPanel';
 import LiveFeed from '../components/dashboard/LiveFeed';
@@ -23,51 +33,184 @@ import HistoryPanel from '../components/dashboard/HistoryPanel';
 import ConnectorPanel from '../components/dashboard/ConnectorPanel';
 import KickBidderModal from '../components/dashboard/KickBidderModal';
 
-const ACTION_LABELS = Object.freeze({
-  'auction:start': 'Mulai lelang',
-  'auction:pause': 'Jeda lelang',
-  'auction:resume': 'Lanjutkan lelang',
-  'auction:stop': 'Hentikan lelang',
-  'auction:reset_timer': 'Reset timer',
-  'auction:undo_bid': 'Undo bid',
-  'auction:kick_bidder': 'Kick penawar',
-  'auction:manual_bid': 'Manual bid',
-  'simulator:send': 'Kirim komentar simulator',
-});
+const WORKSPACE_TABS = Object.freeze([
+  { id: 'feed', idLabel: 'Live Feed', enLabel: 'Live Feed' },
+  { id: 'setup', idLabel: 'Setup Item', enLabel: 'Item Setup' },
+  { id: 'appearance', idLabel: 'Tampilan', enLabel: 'Appearance' },
+  { id: 'connectors', idLabel: 'Konektor', enLabel: 'Connectors' },
+  { id: 'sim', idLabel: 'Simulator', enLabel: 'Simulator' },
+  { id: 'history', idLabel: 'Riwayat', enLabel: 'History' },
+]);
 
-function statusHint(state) {
+function getActionLabel(event, language) {
+  if (language === 'en') {
+    const enMap = {
+      'auction:start': 'Start auction',
+      'auction:pause': 'Pause auction',
+      'auction:resume': 'Resume auction',
+      'auction:stop': 'Stop auction',
+      'auction:reset_timer': 'Reset timer',
+      'auction:undo_bid': 'Undo bid',
+      'auction:kick_bidder': 'Kick bidder',
+      'auction:manual_bid': 'Manual bid',
+      'simulator:send': 'Send simulator comment',
+      'settings:update': 'Update settings',
+    };
+    return enMap[event] ?? event;
+  }
+  const idMap = {
+    'auction:start': 'Mulai lelang',
+    'auction:pause': 'Jeda lelang',
+    'auction:resume': 'Lanjutkan lelang',
+    'auction:stop': 'Hentikan lelang',
+    'auction:reset_timer': 'Reset timer',
+    'auction:undo_bid': 'Undo bid',
+    'auction:kick_bidder': 'Kick penawar',
+    'auction:manual_bid': 'Manual bid',
+    'simulator:send': 'Kirim komentar simulator',
+    'settings:update': 'Simpan pengaturan',
+  };
+  return idMap[event] ?? event;
+}
+
+function getStatusHint(state, t, language) {
   switch (state.status) {
     case AUCTION_STATUS.LIVE:
-      return 'Lelang berjalan — bid dari chat dan simulator diproses real-time.';
+      return t('stage.hintLive');
     case AUCTION_STATUS.PAUSED:
-      return 'Lelang dijeda. Timer dibekukan dan bid akan ditolak sampai host menekan RESUME.';
+      return t('stage.hintPaused');
     case AUCTION_STATUS.SOLD:
-      return `Terjual kepada ${
-        state.highestBidder?.displayName ?? 'pemenang'
-      }. UNDO BID dapat mem-fallback pemenang ke peringkat berikutnya.`;
+      return t('stage.hintSold', {
+        name: state.highestBidder?.displayName ?? (language === 'en' ? 'winner' : 'pemenang'),
+      });
     case AUCTION_STATUS.CANCELLED:
-      return 'Lelang dibatalkan tanpa pemenang. Siapkan item berikutnya lalu tekan START.';
+      return t('stage.hintCancelled');
     case AUCTION_STATUS.IDLE:
     default:
-      return 'Isi pengaturan item lalu tekan START untuk memulai lelang.';
+      return t('stage.hintIdle');
   }
 }
 
-/**
- * Host Dashboard (`/dashboard`): kontrol lelang, simulator, manual bid,
- * live feed, leaderboard + KICK, blacklist, dan riwayat/export CSV.
- */
-export default function Dashboard() {
+function HeaderCurrencyIndicator({ currency, onClick, label }) {
+  const active = currency ?? DEFAULT_CURRENCY;
+  const type = active.type ?? DEFAULT_CURRENCY.type;
+  const rawValue =
+    typeof active.value === 'string' && active.value.trim() !== ''
+      ? active.value.trim()
+      : DEFAULT_CURRENCY.value;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [type, rawValue]);
+
+  const safeUrl = type === 'image' ? resolveMediaUrl(rawValue) : '';
+  const showImage = type === 'image' && safeUrl !== '' && !imgFailed;
+
+  return (
+    <button
+      type="button"
+      data-testid="header-currency-button"
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-bold text-gold-300 transition hover:border-gold-400/40 hover:bg-gold-400/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/70"
+    >
+      {showImage ? (
+        <img
+          src={safeUrl}
+          alt=""
+          onError={() => setImgFailed(true)}
+          className="h-4 w-4 rounded-sm object-contain"
+        />
+      ) : (
+        <span>{type === 'image' ? '¤' : rawValue}</span>
+      )}
+    </button>
+  );
+}
+
+function StageItemPreview({ state, noActiveItemText }) {
+  const mode = state.itemDisplayMode || 'text';
+  const itemName = state.itemName || noActiveItemText;
+  const resolvedUrl = resolveMediaUrl(state.itemImageUrl);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedUrl, state.auctionId]);
+
+  const canShowImage = Boolean(resolvedUrl) && !imgFailed;
+
+  if (mode === 'image_only' && canShowImage) {
+    return (
+      <div className="mt-3">
+        <h1 id="auction-status-title" className="sr-only">
+          {itemName}
+        </h1>
+        <div className="flex max-h-44 w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-ink-950/80 p-2">
+          <img
+            src={resolvedUrl}
+            alt={itemName}
+            onError={() => setImgFailed(true)}
+            className="max-h-40 w-auto max-w-full rounded-lg object-contain"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'image_text' && canShowImage) {
+    return (
+      <div className="mt-3 flex items-center gap-3">
+        <img
+          src={resolvedUrl}
+          alt={itemName}
+          onError={() => setImgFailed(true)}
+          className="h-14 w-14 shrink-0 rounded-xl border border-white/10 bg-ink-950/80 object-cover"
+        />
+        <h1
+          id="auction-status-title"
+          className="min-w-0 break-words text-xl font-black tracking-tight text-slate-50 sm:text-2xl"
+        >
+          {itemName}
+        </h1>
+      </div>
+    );
+  }
+
+  return (
+    <h1
+      id="auction-status-title"
+      className="mt-2.5 break-words text-xl font-black tracking-tight text-slate-50 sm:text-2xl"
+    >
+      {itemName}
+    </h1>
+  );
+}
+
+function DashboardWorkspace({ hostKey, authRequired, onLock, onAuthError }) {
+  const {
+    settings: ctxSettings,
+    setSettings: setCtxSettings,
+    currency: ctxCurrency,
+    language: ctxLanguage,
+    t,
+  } = useSettings();
+
+  const [activeTab, setActiveTab] = useState('feed');
   const [form, setForm] = useState(DEFAULT_AUCTION_FORM);
   const [formError, setFormError] = useState('');
   const [feed, setFeed] = useState([]);
   const [busyAction, setBusyAction] = useState(null);
   const [ackError, setAckError] = useState(null);
   const [kickTarget, setKickTarget] = useState(null);
+  const [copiedOverlay, setCopiedOverlay] = useState(false);
 
   const feedSeqRef = useRef(0);
   const busyRef = useRef(null);
   const activeAuctionRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
   const pushFeed = useCallback((entry) => {
     feedSeqRef.current += 1;
@@ -112,17 +255,44 @@ export default function Dashboard() {
   const {
     connected,
     connectionError,
+    authError,
     state,
+    settings: socketSettings,
     remainingSeconds,
     connectors,
     blacklist,
     emitAction,
   } = useSocket('dashboard', {
+    hostKey,
     handlers: {
       onBidAccepted: handleBidAccepted,
       onBidRejected: handleBidRejected,
     },
   });
+
+  useEffect(() => {
+    if (socketSettings && typeof socketSettings === 'object') {
+      setCtxSettings(socketSettings);
+    }
+  }, [socketSettings, setCtxSettings]);
+
+  useEffect(() => {
+    if (authError) {
+      onAuthError?.();
+    }
+  }, [authError, onAuthError]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activeSettings = ctxSettings ?? socketSettings ?? DEFAULT_SETTINGS;
+  const language = ctxLanguage === 'en' ? 'en' : 'id';
+  const currency = ctxCurrency ?? activeSettings.currency ?? DEFAULT_CURRENCY;
 
   const status = state.status ?? AUCTION_STATUS.IDLE;
   const isLive = status === AUCTION_STATUS.LIVE;
@@ -134,16 +304,15 @@ export default function Dashboard() {
     ? state.antiSnipeThresholdSec
     : 0;
   const timerDanger = isLive && threshold > 0 && remainingSeconds <= threshold;
-  const duration = Number.isFinite(state.durationSeconds) && state.durationSeconds > 0
-    ? state.durationSeconds
-    : 0;
-  const progress = duration > 0
-    ? Math.min(100, Math.max(0, (remainingSeconds / duration) * 100))
-    : 0;
+  const duration =
+    Number.isFinite(state.durationSeconds) && state.durationSeconds > 0
+      ? state.durationSeconds
+      : 0;
+  const progress =
+    duration > 0 ? Math.min(100, Math.max(0, (remainingSeconds / duration) * 100)) : 0;
   const canKick =
     connected && busyAction === null && isKickableStatus(status) && state.topBidders.length > 0;
 
-  // Bersihkan Live Feed saat lelang baru dimulai (auctionId berbeda).
   useEffect(() => {
     if (isActiveStatus(state.status) && state.auctionId !== null) {
       if (activeAuctionRef.current !== null && activeAuctionRef.current !== state.auctionId) {
@@ -153,7 +322,6 @@ export default function Dashboard() {
     }
   }, [state.status, state.auctionId]);
 
-  // Tutup modal KICK bila status tidak lagi mengizinkan.
   useEffect(() => {
     if (kickTarget && !isKickableStatus(state.status)) {
       setKickTarget(null);
@@ -165,7 +333,10 @@ export default function Dashboard() {
       if (busyRef.current) {
         return {
           ok: false,
-          error: { code: 'BUSY', message: 'Masih memproses aksi lain' },
+          error: {
+            code: 'BUSY',
+            message: language === 'en' ? 'Another action is in progress' : 'Masih memproses aksi lain',
+          },
         };
       }
       busyRef.current = event;
@@ -186,17 +357,42 @@ export default function Dashboard() {
         setBusyAction(null);
       }
     },
-    [emitAction],
+    [emitAction, language],
   );
 
   const handleStart = async () => {
     const built = buildStartPayload(form);
     if (!built.ok) {
       setFormError(built.error);
+      setActiveTab('setup');
       return;
     }
     setFormError('');
     await runControlAction('auction:start', built.payload);
+  };
+
+  const handleLanguageSwitch = async (nextLang) => {
+    if (nextLang === language) return;
+    await runControlAction('settings:update', { language: nextLang });
+  };
+
+  const handleCopyOverlayUrl = async () => {
+    const overlayUrl = `${window.location.origin}/overlay`;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(overlayUrl);
+      } else {
+        return;
+      }
+      setCopiedOverlay(true);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedOverlay(false);
+        copyTimerRef.current = null;
+      }, 2000);
+    } catch {
+      // Clipboard blocked in unsupported context; keep UI silent without crashing.
+    }
   };
 
   const handleKickConfirm = useCallback(
@@ -207,59 +403,110 @@ export default function Dashboard() {
   const closeKickModal = useCallback(() => setKickTarget(null), []);
 
   const controlsDisabled = !connected || busyAction !== null;
+  const connectedConnectorsCount = ['youtube', 'tiktok', 'twitch'].filter(
+    (p) => connectors?.[p]?.status === 'CONNECTED',
+  ).length;
+
+  const openingBidFormatted =
+    typeof state.openBid === 'number'
+      ? formatAmountWithCurrency(state.openBid, currency)
+      : null;
 
   return (
-    <div className="min-h-screen">
-      <header className="sticky top-0 z-30 border-b border-white/10 bg-ink-950/80 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6 xl:px-8">
-          <div className="flex items-center gap-3">
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-gold-300 to-gold-600 text-ink-950 shadow-gold">
+    <div className="min-h-screen overflow-x-clip bg-ink-950 text-slate-100">
+      <header className="sticky top-0 z-30 border-b border-white/10 bg-ink-950/90 backdrop-blur-xl">
+        <div className="mx-auto flex min-h-[4rem] max-w-[1680px] flex-wrap items-center justify-between gap-2.5 px-4 py-2 sm:px-5 lg:flex-nowrap">
+          <div className="flex shrink-0 items-center gap-2.5">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-gold-300 to-gold-600 text-ink-950 shadow-gold">
               <svg
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="2"
+                strokeWidth="2.2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 aria-hidden="true"
-                className="h-5 w-5"
+                className="h-4 w-4"
               >
                 <path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z" />
               </svg>
             </span>
-            <div>
-              <p className="text-base font-black tracking-tight text-slate-50">
-                MultiBid <span className="text-gold-400">Live</span>
-              </p>
-              <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-slate-500">
-                Host Dashboard
-              </p>
-            </div>
+            <p className="whitespace-nowrap text-sm font-black tracking-tight text-slate-50 sm:text-base">
+              MultiBid <span className="text-gold-400">Live</span>
+            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <StatusBadge status={status} />
+          <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
             <span
               role="status"
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold ${
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold ${
                 connected
                   ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
                   : 'border-rose-400/30 bg-rose-400/10 text-rose-200'
               }`}
             >
               <span
-                className={`h-2 w-2 rounded-full ${
+                className={`h-1.5 w-1.5 rounded-full ${
                   connected ? 'animate-pulse bg-emerald-400' : 'bg-rose-400'
                 }`}
                 aria-hidden="true"
               />
-              {connected ? 'Terhubung' : connectionError ? 'Terputus' : 'Menyambung…'}
+              {connected
+                ? t('header.connected')
+                : connectionError
+                  ? t('header.disconnected')
+                  : t('header.connecting')}
             </span>
+
+            <HeaderCurrencyIndicator
+              currency={currency}
+              onClick={() => setActiveTab('appearance')}
+              label={
+                language === 'en'
+                  ? 'Open appearance & currency settings'
+                  : 'Buka pengaturan tampilan & mata uang'
+              }
+            />
+
+            <div
+              className="inline-flex h-8 shrink-0 items-center rounded-lg border border-white/10 bg-ink-900 p-0.5"
+              role="group"
+              aria-label={t('appearance.language')}
+            >
+              {['id', 'en'].map((lang) => {
+                const active = language === lang;
+                return (
+                  <button
+                    key={lang}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleLanguageSwitch(lang)}
+                    disabled={!connected || busyAction !== null}
+                    className={`h-full rounded-md px-2 text-[11px] font-bold transition ${
+                      active
+                        ? 'bg-gold-500 text-ink-950'
+                        : 'text-slate-400 hover:text-slate-100'
+                    } disabled:cursor-not-allowed disabled:opacity-50`}
+                  >
+                    {lang === 'id' ? t('header.langId') : t('header.langEn')}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCopyOverlayUrl}
+              className="btn-secondary h-8 shrink-0 px-2.5 py-0 text-xs whitespace-nowrap"
+            >
+              {copiedOverlay ? t('header.overlayCopied') : t('header.copyOverlayUrl')}
+            </button>
+
             <a
               href="/overlay"
               target="_blank"
               rel="noreferrer"
-              className="btn-secondary px-3 py-1.5 text-xs"
+              className="btn-secondary h-8 shrink-0 px-2.5 py-0 text-xs whitespace-nowrap"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -269,26 +516,37 @@ export default function Dashboard() {
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 aria-hidden="true"
-                className="h-4 w-4"
+                className="h-3.5 w-3.5"
               >
                 <rect x="3" y="4" width="18" height="13" rx="2.5" />
                 <path d="M8 21h8M12 17v4" />
               </svg>
-              Buka Overlay
+              {t('header.openOverlay')}
             </a>
+
+            {authRequired ? (
+              <button
+                type="button"
+                onClick={onLock}
+                className="btn-danger h-8 shrink-0 px-2.5 py-0 text-xs whitespace-nowrap"
+              >
+                {language === 'en' ? 'Lock' : 'Kunci'}
+              </button>
+            ) : null}
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 xl:px-8">
+      <main className="mx-auto flex max-w-[1680px] flex-col gap-3 p-4 lg:h-[calc(100vh-4rem)] lg:overflow-hidden lg:p-5">
         {!connected ? (
           <div
             role="alert"
-            className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100"
+            className="flex shrink-0 flex-wrap items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-100 sm:text-sm"
           >
-            <span className="font-semibold">Tidak terhubung ke server.</span>
+            <span className="font-semibold">{t('header.reconnectingAlert')}</span>
             <span className="text-amber-100/80">
-              Menyambung ulang otomatis…{connectionError ? ` (${connectionError})` : ''}
+              {t('header.reconnectingDetail')}
+              {connectionError ? ` (${connectionError})` : ''}
             </span>
           </div>
         ) : null}
@@ -296,11 +554,13 @@ export default function Dashboard() {
         {ackError ? (
           <div
             role="alert"
-            className="flex items-start justify-between gap-4 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3.5 text-sm text-rose-100"
+            className="flex shrink-0 items-start justify-between gap-4 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-100 sm:text-sm"
           >
             <div>
               <p className="font-semibold">
-                Aksi gagal: {ACTION_LABELS[ackError.event] ?? ackError.event}
+                {t('stage.actionFailed', {
+                  action: getActionLabel(ackError.event, language),
+                })}
               </p>
               <p className="mt-0.5 text-rose-200/90">
                 {ackError.message}{' '}
@@ -314,346 +574,375 @@ export default function Dashboard() {
               onClick={() => setAckError(null)}
               className="shrink-0 rounded-lg border border-rose-400/30 px-2.5 py-1 text-xs font-semibold text-rose-100 transition hover:bg-rose-500/20"
             >
-              Tutup
+              {t('common.close')}
             </button>
           </div>
         ) : null}
 
-        <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
           {/* ---------------------------------------------------------------- */}
-          {/* Status lelang + kontrol utama                                    */}
+          {/* Left column: Pinned Live Stage + Compact Top 3 Leaderboard       */}
           {/* ---------------------------------------------------------------- */}
-          <section
-            className="panel relative overflow-hidden p-5 sm:p-6 xl:col-span-8"
-            aria-labelledby="auction-status-title"
-          >
-            <div
-              className="pointer-events-none absolute -right-24 -top-28 h-72 w-72 rounded-full bg-gold-500/10 blur-3xl"
-              aria-hidden="true"
-            />
-            <div className="relative">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <StatusBadge status={status} />
+          <div className="scroll-slim flex min-h-0 flex-col gap-4 lg:col-span-5 lg:overflow-y-auto lg:pr-1">
+            <section
+              className="panel relative overflow-hidden p-4 sm:p-5"
+              aria-labelledby="auction-status-title"
+            >
+              <div
+                className="pointer-events-none absolute -right-24 -top-28 h-60 w-60 rounded-full bg-gold-500/10 blur-3xl"
+                aria-hidden="true"
+              />
+              <div className="relative">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge status={status} size="sm" />
                     {state.auctionId !== null ? (
                       <span className="font-mono text-xs text-slate-500">
-                        Auction #{state.auctionId}
+                        #{state.auctionId}
                       </span>
                     ) : null}
                     {isPaused ? (
-                      <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-amber-200">
-                        Timer dibekukan
+                      <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-200">
+                        {t('stage.timerFrozen')}
                       </span>
                     ) : null}
                   </div>
-                  <h1
-                    id="auction-status-title"
-                    className="mt-3 max-w-2xl break-words text-2xl font-black tracking-tight text-slate-50 sm:text-3xl"
-                  >
-                    {state.itemName || 'Belum ada lelang aktif'}
-                  </h1>
-                  <p className="mt-1.5 max-w-2xl text-sm text-slate-400">{statusHint(state)}</p>
+                  <p className="eyebrow">{t('stage.eyebrow')}</p>
                 </div>
 
+                <StageItemPreview
+                  state={state}
+                  noActiveItemText={t('stage.noActiveItem')}
+                />
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  {getStatusHint(state, t, language)}
+                </p>
+
+                {/* Timer + Progress + Anti-snipe zone */}
                 <div
-                  className={`shrink-0 rounded-2xl border px-4 py-3 text-right ${
+                  className={`mt-4 rounded-xl border px-3.5 py-2.5 ${
                     timerDanger
                       ? 'border-rose-400/40 bg-rose-500/10'
-                      : 'border-white/10 bg-white/[0.035]'
+                      : 'border-white/10 bg-ink-950/60'
                   }`}
                 >
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-slate-500">
-                    Sisa Waktu
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
+                        {t('stage.timeLeft')}
+                      </p>
+                      {timerDanger ? (
+                        <p className="mt-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-300">
+                          {t('stage.antiSnipeZone')}
+                        </p>
+                      ) : null}
+                    </div>
+                    <p
+                      data-testid="dashboard-timer"
+                      className={`font-mono text-3xl font-black tabular-nums leading-none ${
+                        timerDanger
+                          ? 'timer-danger'
+                          : isActive
+                            ? 'text-slate-50'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      {formatTimer(remainingSeconds)}
+                    </p>
+                  </div>
+                  <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.07]">
+                    <div
+                      className={`h-full rounded-full transition-[width] duration-500 ease-linear ${
+                        timerDanger
+                          ? 'bg-rose-400'
+                          : isPaused
+                            ? 'bg-amber-400/70'
+                            : 'bg-gradient-to-r from-gold-500 to-gold-300'
+                      }`}
+                      style={{ width: `${progress}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Prices */}
+                <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="rounded-xl border border-gold-500/25 bg-gold-500/[0.07] p-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-gold-300/80">
+                      {t('stage.currentPrice')}
+                    </p>
+                    <p className="mt-1 font-mono text-lg font-black text-gold-300">
+                      <CurrencyAmount amount={hasBid ? state.currentHighestBid : null} />
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+                      {hasBid
+                        ? isSold
+                          ? t('stage.finalPriceHint')
+                          : t('stage.highestValidBidHint')
+                        : openingBidFormatted
+                          ? t('stage.openingBidHint', { amount: openingBidFormatted })
+                          : t('stage.noBidsYet')}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+                      {t('stage.minNextBid')}
+                    </p>
+                    <p className="mt-1 font-mono text-lg font-black text-slate-100">
+                      <CurrencyAmount
+                        amount={isActive && typeof state.minNextBid === 'number' ? state.minNextBid : null}
+                      />
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+                      {isActive
+                        ? hasBid
+                          ? t('stage.minNextBidIncrementHint')
+                          : t('stage.minNextBidFirstHint')
+                        : t('stage.minNextBidInactiveHint')}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+                      {t('stage.binPrice')}
+                    </p>
+                    <p className="mt-1 font-mono text-lg font-black text-slate-100">
+                      <CurrencyAmount
+                        amount={typeof state.binPrice === 'number' ? state.binPrice : null}
+                        fallback={t('common.inactive')}
+                      />
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+                      {typeof state.binPrice === 'number'
+                        ? t('stage.binActiveHint')
+                        : t('stage.binInactiveHint')}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Highest bidder pill */}
+                {state.highestBidder ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      {isSold ? t('stage.winner') : t('stage.highestBidder')}
+                    </span>
+                    <PlatformBadge platform={state.highestBidder.platform} size="sm" />
+                    <span className="truncate text-sm font-semibold text-slate-100">
+                      {state.highestBidder.displayName}
+                    </span>
+                    <span className="truncate text-xs text-slate-500">
+                      @{state.highestBidder.username}
+                    </span>
+                  </div>
+                ) : null}
+
+                {/* 6 Control Buttons */}
+                <div className="mt-4 border-t border-white/10 pt-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      {t('stage.controls')}
+                    </p>
+                    {busyAction ? (
+                      <span role="status" className="text-xs font-medium text-gold-300">
+                        {t('stage.processing', {
+                          action: getActionLabel(busyAction, language),
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    <button
+                      type="button"
+                      onClick={handleStart}
+                      disabled={controlsDisabled || isActive}
+                      className="btn-primary px-3 py-2 text-xs"
+                    >
+                      {t('stage.start')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runControlAction('auction:pause')}
+                      disabled={controlsDisabled || !isLive}
+                      className="btn-secondary px-3 py-2 text-xs"
+                    >
+                      {t('stage.pause')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runControlAction('auction:resume')}
+                      disabled={controlsDisabled || !isPaused}
+                      className="btn-success px-3 py-2 text-xs"
+                    >
+                      {t('stage.resume')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runControlAction('auction:stop')}
+                      disabled={controlsDisabled || !isActive}
+                      className="btn-danger px-3 py-2 text-xs"
+                    >
+                      {t('stage.stop')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runControlAction('auction:reset_timer')}
+                      disabled={controlsDisabled || !isActive}
+                      className="btn-secondary px-3 py-2 text-xs"
+                    >
+                      {t('stage.resetTimer')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runControlAction('auction:undo_bid')}
+                      disabled={controlsDisabled || !isUndoableStatus(status) || !hasBid}
+                      className="btn-secondary px-3 py-2 text-xs"
+                    >
+                      {t('stage.undoBid')}
+                    </button>
+                  </div>
+
+                  <p className="mt-2.5 text-[11px] leading-relaxed text-slate-500">
+                    {t('stage.controlsFootnote')}
                   </p>
-                  <p
-                    data-testid="dashboard-timer"
-                    className={`mt-1 font-mono text-3xl font-black tabular-nums sm:text-4xl ${
-                      timerDanger
-                        ? 'timer-danger'
-                        : isActive
-                          ? 'text-slate-50'
-                          : 'text-slate-500'
+                </div>
+              </div>
+            </section>
+
+            <section
+              className="panel p-4 sm:p-5"
+              aria-labelledby="leaderboard-title"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="eyebrow">{t('leaderboard.eyebrow')}</p>
+                  <h2 id="leaderboard-title" className="mt-0.5 text-base font-bold text-slate-50">
+                    {t('leaderboard.title')}
+                  </h2>
+                </div>
+                <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-slate-400">
+                  {t('leaderboard.topBadge')}
+                </span>
+              </div>
+
+              <Leaderboard
+                bidders={state.topBidders}
+                onKick={setKickTarget}
+                canKick={canKick}
+                className="mt-3"
+              />
+
+              <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
+                {t('leaderboard.footnote')}
+              </p>
+            </section>
+          </div>
+
+          {/* ---------------------------------------------------------------- */}
+          {/* Right column: Tabbed Workspace                                   */}
+          {/* ---------------------------------------------------------------- */}
+          <div className="flex min-h-0 flex-col lg:col-span-7 lg:overflow-hidden">
+            <div
+              role="tablist"
+              aria-label={t('tabs.ariaLabel')}
+              className="scroll-slim flex shrink-0 items-center gap-1.5 overflow-x-auto rounded-2xl border border-white/10 bg-ink-900/95 p-1.5"
+            >
+              {WORKSPACE_TABS.map((tab) => {
+                const selected = activeTab === tab.id;
+                const label = language === 'en' ? tab.enLabel : tab.idLabel;
+                return (
+                  <button
+                    key={tab.id}
+                    id={`workspace-tab-${tab.id}`}
+                    role="tab"
+                    type="button"
+                    aria-selected={selected}
+                    aria-controls={`workspace-panel-${tab.id}`}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/70 ${
+                      selected
+                        ? 'border-gold-400/45 bg-gold-500/15 text-gold-300'
+                        : 'border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                     }`}
                   >
-                    {formatTimer(remainingSeconds)}
-                  </p>
-                  {timerDanger ? (
-                    <p className="mt-1 text-[10px] font-bold uppercase tracking-wider text-rose-300">
-                      Anti-snipe zone
-                    </p>
-                  ) : null}
-                </div>
-              </div>
+                    <span>{label}</span>
+                    {tab.id === 'feed' && feed.length > 0 ? (
+                      <span className="rounded-full bg-white/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-200">
+                        {feed.length}
+                      </span>
+                    ) : null}
+                    {tab.id === 'connectors' && connectedConnectorsCount > 0 ? (
+                      <span className="rounded-full bg-emerald-400/20 px-1.5 py-0.5 font-mono text-[10px] leading-none text-emerald-200">
+                        {connectedConnectorsCount}/3
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
 
-              <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                <div
-                  className={`h-full rounded-full transition-[width] duration-500 ease-linear ${
-                    timerDanger
-                      ? 'bg-rose-400'
-                      : isPaused
-                        ? 'bg-amber-400/70'
-                        : 'bg-gradient-to-r from-gold-500 to-gold-300'
-                  }`}
-                  style={{ width: `${progress}%` }}
+            <div
+              role="tabpanel"
+              id={`workspace-panel-${activeTab}`}
+              aria-labelledby={`workspace-tab-${activeTab}`}
+              className="scroll-slim mt-3 min-h-0 flex-1 space-y-4 lg:overflow-y-auto lg:pb-4 lg:pr-1"
+            >
+              {activeTab === 'feed' ? <LiveFeed items={feed} /> : null}
+
+              {activeTab === 'setup' ? (
+                <AuctionSetupForm
+                  form={form}
+                  onChange={setForm}
+                  error={formError}
+                  status={status}
+                  hostKey={hostKey}
                 />
-              </div>
-
-              <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                <div className="rounded-2xl border border-gold-500/25 bg-gold-500/[0.07] p-4">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-gold-300/80">
-                    Harga Berjalan
-                  </p>
-                  <p className="mt-1.5 font-mono text-2xl font-black text-gold-300">
-                    {hasBid ? formatRupiah(state.currentHighestBid) : '—'}
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {hasBid
-                      ? isSold
-                        ? 'Harga akhir lelang'
-                        : 'Bid valid tertinggi saat ini'
-                      : typeof state.openBid === 'number'
-                        ? `Bid pembuka ${formatRupiah(state.openBid)}`
-                        : 'Belum ada bid'}
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
-                    Minimum Bid Berikutnya
-                  </p>
-                  <p className="mt-1.5 font-mono text-2xl font-black text-slate-100">
-                    {isActive && typeof state.minNextBid === 'number'
-                      ? formatRupiah(state.minNextBid)
-                      : '—'}
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {isActive
-                      ? hasBid
-                        ? 'Harga tertinggi + bid increment'
-                        : 'Bid pertama = open bid'
-                      : 'Tersedia saat lelang LIVE/PAUSED'}
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
-                    Harga BIN
-                  </p>
-                  <p className="mt-1.5 font-mono text-2xl font-black text-slate-100">
-                    {typeof state.binPrice === 'number' ? formatRupiah(state.binPrice) : 'Tidak aktif'}
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {typeof state.binPrice === 'number'
-                      ? 'Nominal ≥ BIN langsung SOLD'
-                      : 'Isi harga BIN di form untuk mengaktifkan'}
-                  </p>
-                </div>
-              </div>
-
-              {state.highestBidder ? (
-                <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-3">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    {isSold ? 'Pemenang' : 'Penawar Tertinggi'}
-                  </span>
-                  <PlatformBadge platform={state.highestBidder.platform} size="sm" />
-                  <span className="text-sm font-semibold text-slate-100">
-                    {state.highestBidder.displayName}
-                  </span>
-                  <span className="text-xs text-slate-500">@{state.highestBidder.username}</span>
-                </div>
               ) : null}
 
-              <div className="mt-5 border-t border-white/10 pt-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Kontrol Lelang
-                  </p>
-                  {busyAction ? (
-                    <span role="status" className="text-xs font-medium text-gold-300">
-                      Memproses {ACTION_LABELS[busyAction] ?? busyAction}…
-                    </span>
-                  ) : null}
-                </div>
+              {activeTab === 'appearance' ? (
+                <AppearancePanel
+                  settings={activeSettings}
+                  emitAction={emitAction}
+                  connected={connected}
+                  hostKey={hostKey}
+                />
+              ) : null}
 
-                <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
-                  <button
-                    type="button"
-                    onClick={handleStart}
-                    disabled={controlsDisabled || isActive}
-                    title={
-                      isActive
-                        ? 'START hanya aktif saat IDLE, SOLD, atau CANCELLED'
-                        : 'Mulai lelang dengan pengaturan di form'
-                    }
-                    className="btn-primary"
-                  >
-                    START
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => runControlAction('auction:pause')}
-                    disabled={controlsDisabled || !isLive}
-                    title="Bekukan timer (hanya saat LIVE)"
-                    className="btn-secondary"
-                  >
-                    PAUSE
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => runControlAction('auction:resume')}
-                    disabled={controlsDisabled || !isPaused}
-                    title="Lanjutkan timer (hanya saat PAUSED)"
-                    className="btn-success"
-                  >
-                    RESUME
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => runControlAction('auction:stop')}
-                    disabled={controlsDisabled || !isActive}
-                    title="Hentikan lelang: ada bid → SOLD, tanpa bid → CANCELLED"
-                    className="btn-danger"
-                  >
-                    STOP
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => runControlAction('auction:reset_timer')}
-                    disabled={controlsDisabled || !isActive}
-                    title="Kembalikan sisa waktu ke durasi awal lelang"
-                    className="btn-secondary"
-                  >
-                    RESET TIMER
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => runControlAction('auction:undo_bid')}
-                    disabled={
-                      controlsDisabled || !isUndoableStatus(status) || !hasBid
-                    }
-                    title={
-                      hasBid
-                        ? 'Batalkan bid valid tertinggi (fallback saat SOLD)'
-                        : 'Belum ada bid yang dapat dibatalkan'
-                    }
-                    className="btn-secondary"
-                  >
-                    UNDO BID
-                  </button>
-                </div>
+              {activeTab === 'connectors' ? (
+                <ConnectorPanel
+                  connectors={connectors}
+                  emitAction={emitAction}
+                  connected={connected}
+                />
+              ) : null}
 
-                <p className="mt-3 text-xs leading-relaxed text-slate-500">
-                  Tombol nonaktif otomatis bila status tidak sesuai. Saat <strong>SOLD</strong>,{' '}
-                  <strong>UNDO BID</strong> mem-fallback pemenang ke penawar tertinggi berikutnya
-                  atau membatalkan lelang bila tidak ada bid tersisa.
-                </p>
-              </div>
+              {activeTab === 'sim' ? (
+                <>
+                  <SimulatorPanel emitAction={emitAction} connected={connected} />
+                  <ManualBidPanel
+                    emitAction={emitAction}
+                    status={status}
+                    connected={connected}
+                    minNextBid={state.minNextBid}
+                    binPrice={state.binPrice}
+                  />
+                </>
+              ) : null}
+
+              {activeTab === 'history' ? (
+                <>
+                  <HistoryPanel
+                    status={status}
+                    auctionId={state.auctionId}
+                    endedAt={state.endedAt}
+                    hostKey={hostKey}
+                  />
+                  <BlacklistPanel entries={blacklist} hostKey={hostKey} />
+                </>
+              ) : null}
             </div>
-          </section>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Leaderboard + KICK                                               */}
-          {/* ---------------------------------------------------------------- */}
-          <section
-            className="panel flex flex-col p-5 sm:p-6 xl:col-span-4"
-            aria-labelledby="leaderboard-title"
-          >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <p className="eyebrow">Peringkat Penawar</p>
-                <h2 id="leaderboard-title" className="mt-1 text-lg font-bold text-slate-50">
-                  Leaderboard
-                </h2>
-                <p className="mt-1 text-sm text-slate-400">
-                  Top 3 penawar unik berdasarkan bid valid tertinggi.
-                </p>
-              </div>
-              <span className="rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-400">
-                Top 3
-              </span>
-            </div>
-
-            <Leaderboard
-              bidders={state.topBidders}
-              onKick={setKickTarget}
-              canKick={canKick}
-              className="mt-5"
-            />
-
-            <p className="mt-4 text-xs leading-relaxed text-slate-500">
-              <strong className="text-slate-400">KICK</strong> menambahkan penawar ke blacklist dan
-              membatalkan seluruh bid-nya di lelang aktif. Bila pemenang SOLD terkena KICK,
-              pemenang berpindah ke penawar tertinggi berikutnya.
-            </p>
-          </section>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Konektor platform live                                           */}
-          {/* ---------------------------------------------------------------- */}
-          <div className="xl:col-span-12">
-            <ConnectorPanel
-              connectors={connectors}
-              emitAction={emitAction}
-              connected={connected}
-            />
-          </div>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Form pengaturan item                                             */}
-          {/* ---------------------------------------------------------------- */}
-          <div className="xl:col-span-7">
-            <AuctionSetupForm
-              form={form}
-              onChange={setForm}
-              error={formError}
-              status={status}
-            />
-          </div>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Simulator + Manual Bid                                           */}
-          {/* ---------------------------------------------------------------- */}
-          <div className="space-y-6 xl:col-span-5">
-            <SimulatorPanel emitAction={emitAction} connected={connected} />
-            <ManualBidPanel
-              emitAction={emitAction}
-              status={status}
-              connected={connected}
-              minNextBid={state.minNextBid}
-              binPrice={state.binPrice}
-            />
-          </div>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Live Feed                                                        */}
-          {/* ---------------------------------------------------------------- */}
-          <div className="xl:col-span-7">
-            <LiveFeed items={feed} />
-          </div>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Blacklist                                                        */}
-          {/* ---------------------------------------------------------------- */}
-          <div className="xl:col-span-5">
-            <BlacklistPanel entries={blacklist} />
-          </div>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Riwayat + Export CSV                                             */}
-          {/* ---------------------------------------------------------------- */}
-          <div className="xl:col-span-12">
-            <HistoryPanel
-              status={status}
-              auctionId={state.auctionId}
-              endedAt={state.endedAt}
-            />
           </div>
         </div>
-
-        <footer className="pb-2 pt-1 text-center text-xs text-slate-600">
-          MultiBid Live · local-first · bind 127.0.0.1
-        </footer>
       </main>
 
       <KickBidderModal
@@ -662,5 +951,164 @@ export default function Dashboard() {
         onConfirm={handleKickConfirm}
       />
     </div>
+  );
+}
+
+/**
+ * Host Dashboard (`/dashboard`): gerbang autentikasi `HOST_KEY` +
+ * Broadcast Control Room 2-kolom dengan workspace bertab.
+ */
+export default function Dashboard() {
+  const { hostKey: ctxHostKey, setHostKey: setCtxHostKey, t } = useSettings();
+  const [authStatus, setAuthStatus] = useState('checking'); // 'checking' | 'open' | 'locked' | 'unlocked'
+  const [authRequired, setAuthRequired] = useState(false);
+  const [activeHostKey, setActiveHostKey] = useState(() => ctxHostKey || getStoredHostKey());
+  const [unlockError, setUnlockError] = useState(null);
+  const mountedRef = useRef(true);
+
+  const persistHostKey = useCallback(
+    (nextKey) => {
+      const normalized = typeof nextKey === 'string' ? nextKey.trim() : '';
+      setActiveHostKey(normalized);
+      setCtxHostKey(normalized);
+      setStoredHostKey(normalized);
+    },
+    [setCtxHostKey],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const initialKey = (ctxHostKey || getStoredHostKey() || '').trim();
+
+    async function checkAuth() {
+      try {
+        const res = await fetch(apiUrl('/api/auth/status'));
+        if (!res || !res.ok) {
+          if (mountedRef.current) {
+            setAuthRequired(false);
+            setAuthStatus('open');
+          }
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (!data || data.required !== true) {
+          if (mountedRef.current) {
+            setAuthRequired(false);
+            setAuthStatus('open');
+          }
+          return;
+        }
+
+        if (mountedRef.current) {
+          setAuthRequired(true);
+        }
+
+        if (!initialKey) {
+          if (mountedRef.current) {
+            setAuthStatus('locked');
+          }
+          return;
+        }
+
+        const verifyRes = await fetch(apiUrl('/api/auth/verify'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(initialKey),
+          },
+          body: JSON.stringify({ hostKey: initialKey }),
+        });
+
+        if (!mountedRef.current) return;
+        if (verifyRes && verifyRes.ok) {
+          persistHostKey(initialKey);
+          setUnlockError(null);
+          setAuthStatus('unlocked');
+        } else {
+          persistHostKey('');
+          setUnlockError(t('unlock.invalidKey'));
+          setAuthStatus('locked');
+        }
+      } catch {
+        if (mountedRef.current) {
+          setAuthRequired(false);
+          setAuthStatus('open');
+        }
+      }
+    }
+
+    void checkAuth();
+    return () => {
+      mountedRef.current = false;
+    };
+    // Run only once on mount to gate socket creation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleUnlock = useCallback(
+    async (candidateKey) => {
+      const trimmed = typeof candidateKey === 'string' ? candidateKey.trim() : '';
+      if (!trimmed) {
+        return { ok: false, error: t('unlock.invalidKey') };
+      }
+
+      const response = await fetch(apiUrl('/api/auth/verify'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders(trimmed),
+        },
+        body: JSON.stringify({ hostKey: trimmed }),
+      });
+
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const message =
+          data && data.error && typeof data.error.message === 'string'
+            ? data.error.message
+            : t('unlock.invalidKey');
+        return { ok: false, error: message };
+      }
+
+      persistHostKey(trimmed);
+      setUnlockError(null);
+      setAuthStatus('unlocked');
+      return { ok: true };
+    },
+    [persistHostKey, t],
+  );
+
+  const handleLock = useCallback(() => {
+    persistHostKey('');
+    setUnlockError(null);
+    setAuthStatus('locked');
+  }, [persistHostKey]);
+
+  const handleAuthError = useCallback(() => {
+    persistHostKey('');
+    setAuthRequired(true);
+    setUnlockError(t('unlock.invalidKey'));
+    setAuthStatus('locked');
+  }, [persistHostKey, t]);
+
+  if (authStatus === 'checking') {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-ink-950 px-4 text-sm text-slate-400">
+        {t('common.loading')}
+      </main>
+    );
+  }
+
+  if (authStatus === 'locked') {
+    return <HostUnlockScreen onUnlock={handleUnlock} error={unlockError} />;
+  }
+
+  return (
+    <DashboardWorkspace
+      hostKey={activeHostKey}
+      authRequired={authRequired}
+      onLock={handleLock}
+      onAuthError={handleAuthError}
+    />
   );
 }
