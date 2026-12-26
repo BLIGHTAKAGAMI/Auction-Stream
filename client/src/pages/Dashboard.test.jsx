@@ -202,6 +202,30 @@ describe('Dashboard — autentikasi host & HostUnlockScreen', () => {
     expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBeNull();
   });
 
+  it('tetap menampilkan HostUnlockScreen dengan error saat POST /api/auth/verify gagal jaringan', async () => {
+    global.fetch.mockImplementation((url, options = {}) => {
+      const target = String(url);
+      if (target.startsWith('/api/auth/status')) {
+        return Promise.resolve(jsonResponse({ required: true }));
+      }
+      if (target.startsWith('/api/auth/verify') && options.method === 'POST') {
+        return Promise.reject(new Error('Network down'));
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+
+    window.localStorage.setItem(HOST_KEY_STORAGE_KEY, 'stored-valid-key');
+    await setup({ state: liveState(), initialHostKey: 'stored-valid-key' });
+
+    expect(await screen.findByLabelText('Host Key')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Network down|tidak dapat|Host key/i,
+    );
+    expect(screen.queryByRole('button', { name: 'START' })).not.toBeInTheDocument();
+    expect(mockSocket.callCount).toBe(0);
+    expect(window.localStorage.getItem(HOST_KEY_STORAGE_KEY)).toBe('stored-valid-key');
+  });
+
   it('kembali ke HostUnlockScreen saat socket melaporkan authError', async () => {
     const { update } = await setup({
       state: liveState(),

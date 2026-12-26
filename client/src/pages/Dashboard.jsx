@@ -981,6 +981,7 @@ export default function Dashboard() {
     const initialKey = (ctxHostKey || getStoredHostKey() || '').trim();
 
     async function checkAuth() {
+      let required = false;
       try {
         const res = await fetch(apiUrl('/api/auth/status'));
         if (!res || !res.ok) {
@@ -991,25 +992,35 @@ export default function Dashboard() {
           return;
         }
         const data = await res.json().catch(() => null);
-        if (!data || data.required !== true) {
-          if (mountedRef.current) {
-            setAuthRequired(false);
-            setAuthStatus('open');
-          }
-          return;
-        }
-
+        required = data?.required === true;
+      } catch {
         if (mountedRef.current) {
-          setAuthRequired(true);
+          setAuthRequired(false);
+          setAuthStatus('open');
         }
+        return;
+      }
 
-        if (!initialKey) {
-          if (mountedRef.current) {
-            setAuthStatus('locked');
-          }
-          return;
+      if (!required) {
+        if (mountedRef.current) {
+          setAuthRequired(false);
+          setAuthStatus('open');
         }
+        return;
+      }
 
+      if (mountedRef.current) {
+        setAuthRequired(true);
+      }
+
+      if (!initialKey) {
+        if (mountedRef.current) {
+          setAuthStatus('locked');
+        }
+        return;
+      }
+
+      try {
         const verifyRes = await fetch(apiUrl('/api/auth/verify'), {
           method: 'POST',
           headers: {
@@ -1029,10 +1040,11 @@ export default function Dashboard() {
           setUnlockError(t('unlock.invalidKey'));
           setAuthStatus('locked');
         }
-      } catch {
+      } catch (err) {
         if (mountedRef.current) {
-          setAuthRequired(false);
-          setAuthStatus('open');
+          const detail = err?.message ? ` (${err.message})` : '';
+          setUnlockError(`${t('header.reconnectingAlert')}${detail}`);
+          setAuthStatus('locked');
         }
       }
     }

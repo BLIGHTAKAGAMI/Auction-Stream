@@ -67,6 +67,8 @@ export default function HistoryPanel({
   const [error, setError] = useState(null);
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const languageRef = useRef(language);
+  languageRef.current = language;
 
   const loadHistory = useCallback(async () => {
     const requestId = ++requestSeqRef.current;
@@ -85,7 +87,7 @@ export default function HistoryPanel({
         const message =
           data && data.error && typeof data.error.message === 'string'
             ? data.error.message
-            : language === 'en'
+            : languageRef.current === 'en'
               ? `Failed to load auction history (HTTP ${response.status})`
               : `Gagal memuat riwayat lelang (HTTP ${response.status})`;
         throw new Error(message);
@@ -97,7 +99,7 @@ export default function HistoryPanel({
       if (requestId === requestSeqRef.current && mountedRef.current) {
         setError(
           err?.message ||
-            (language === 'en'
+            (languageRef.current === 'en'
               ? 'Failed to load auction history'
               : 'Gagal memuat riwayat lelang'),
         );
@@ -107,7 +109,7 @@ export default function HistoryPanel({
         setLoading(false);
       }
     }
-  }, [effectiveHostKey, language]);
+  }, [effectiveHostKey]);
 
   useEffect(() => {
     mountedRef.current = true;
