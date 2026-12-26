@@ -1,8 +1,12 @@
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDatabase } from '../src/db/index.js';
 import { createRepository, RepositoryError } from '../src/db/repository.js';
+import { createMediaStorage, MAX_UPLOAD_BYTES } from '../src/services/mediaStorage.js';
 import {
   API_ERROR_CODES,
   CSV_COLUMNS,
@@ -14,6 +18,9 @@ import {
   formatFilenameTimestamp,
   formatIsoTimestamp,
 } from '../src/routes/api.js';
+
+const PNG_BUF = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+const SVG_BUF = Buffer.from('<svg><script>alert(1)</script></svg>', 'utf8');
 
 const START = {
   itemName: 'Mechanical Keyboard Custom 65%',
@@ -74,15 +81,16 @@ describe('REST API MultiBid Live', () => {
   let baseUrl;
   let clock;
   let broadcasts;
+  let allBroadcasts;
   let connectorsSnapshot;
+  let currencyChanges;
+  let uploadDir;
+  let mediaStorage;
 
-  beforeEach(async () => {
-    db = createDatabase({ dbPath: ':memory:' });
-    repo = createRepository(db);
-    clock = LOCAL_T0;
-    broadcasts = [];
-    connectorsSnapshot = {};
-
+  async function mountServer({ hostKey = '' } = {}) {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
     const app = express();
     app.use(express.json());
     app.use(
@@ -93,6 +101,12 @@ describe('REST API MultiBid Live', () => {
         startedAt: LOCAL_T0 - 3_600_000,
         getConnectorsSnapshot: () => connectorsSnapshot,
         broadcast: (event, payload) => broadcasts.push({ event, payload }),
+        broadcastAll: (event, payload) => allBroadcasts.push({ event, payload }),
+        onCurrencyChanged: async (currency) => {
+          currencyChanges.push(currency);
+        },
+        hostKey,
+        mediaStorage,
       }),
     );
     app.use('/api', (req, res) => {
@@ -105,11 +119,28 @@ describe('REST API MultiBid Live', () => {
     server = http.createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
+  }
+
+  beforeEach(async () => {
+    db = createDatabase({ dbPath: ':memory:' });
+    repo = createRepository(db);
+    clock = LOCAL_T0;
+    broadcasts = [];
+    allBroadcasts = [];
+    currencyChanges = [];
+    connectorsSnapshot = {};
+    uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multibid-api-upload-'));
+    mediaStorage = createMediaStorage({ env: {}, localUploadDir: uploadDir });
+    await mountServer();
   });
 
   afterEach(async () => {
-    await new Promise((resolve) => server.close(resolve));
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+      server = null;
+    }
     db.close();
+    await fs.rm(uploadDir, { recursive: true, force: true });
   });
 
   async function api(path, options = {}) {
@@ -129,11 +160,30 @@ describe('REST API MultiBid Live', () => {
     };
   }
 
-  function postJson(path, payload) {
+  function postJson(path, payload, extraHeaders = {}) {
     return api(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...extraHeaders },
       body: JSON.stringify(payload),
+    });
+  }
+
+  function putJson(path, payload, extraHeaders = {}) {
+    return api(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...extraHeaders },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  function uploadFile(buffer, filename, mimeType, { kind = 'item', headers = {} } = {}) {
+    const form = new FormData();
+    form.append('kind', kind);
+    form.append('file', new Blob([buffer], { type: mimeType }), filename);
+    return api('/api/uploads', {
+      method: 'POST',
+      headers,
+      body: form,
     });
   }
 
@@ -219,13 +269,16 @@ describe('REST API MultiBid Live', () => {
     let cancelledAuction;
     let liveAuction;
 
-    beforeEach(() => {
-      soldAuction = repo.createAuction({
+    beforeEach(async () => {
+      soldAuction = await repo.createAuction({
         ...START,
         itemName: 'Mouse Wireless',
+        itemDisplayMode: 'image_text',
+        itemImageUrl: 'https://cdn.example.com/mouse.png',
+        currency: { type: 'text', value: 'USD', position: 'prefix', thousandSeparator: ',' },
         startedAt: LOCAL_T0,
       });
-      repo.insertBid({
+      await repo.insertBid({
         auctionId: soldAuction.id,
         platform: 'tiktok',
         username: 'budi_santoso',
@@ -234,7 +287,7 @@ describe('REST API MultiBid Live', () => {
         rawMessage: '!bid 100k',
         serverTimestamp: LOCAL_T0 + 1000,
       });
-      repo.insertBid({
+      await repo.insertBid({
         auctionId: soldAuction.id,
         platform: 'youtube',
         username: 'andi_yt',
@@ -243,7 +296,7 @@ describe('REST API MultiBid Live', () => {
         rawMessage: '!bid 110k',
         serverTimestamp: LOCAL_T0 + 2000,
       });
-      repo.insertBid({
+      await repo.insertBid({
         auctionId: soldAuction.id,
         platform: 'twitch',
         username: 'citra_tw',
@@ -252,8 +305,8 @@ describe('REST API MultiBid Live', () => {
         rawMessage: '!bid 120k',
         serverTimestamp: LOCAL_T0 + 3000,
       });
-      repo.invalidateBid(3); // bid tidak valid tidak dihitung di bidCount
-      repo.finalizeAuction(soldAuction.id, {
+      await repo.invalidateBid(3); // bid tidak valid tidak dihitung di bidCount
+      await repo.finalizeAuction(soldAuction.id, {
         status: 'SOLD',
         finalPrice: 110000,
         winnerUsername: 'andi_yt',
@@ -263,23 +316,23 @@ describe('REST API MultiBid Live', () => {
         endedAt: LOCAL_T0 + 60000,
       });
 
-      cancelledAuction = repo.createAuction({
+      cancelledAuction = await repo.createAuction({
         ...START,
         itemName: 'Keyboard Mechanical',
         startedAt: LOCAL_T0 + 100000,
       });
-      repo.finalizeAuction(cancelledAuction.id, {
+      await repo.finalizeAuction(cancelledAuction.id, {
         status: 'CANCELLED',
         endReason: 'NO_BIDS',
         endedAt: LOCAL_T0 + 160000,
       });
 
-      liveAuction = repo.createAuction({
+      liveAuction = await repo.createAuction({
         ...START,
         itemName: 'Headset Gaming',
         startedAt: LOCAL_T0 + 200000,
       });
-      repo.insertBid({
+      await repo.insertBid({
         auctionId: liveAuction.id,
         platform: 'tiktok',
         username: 'budi_santoso',
@@ -290,7 +343,7 @@ describe('REST API MultiBid Live', () => {
       });
     });
 
-    it('mengembalikan array terbaru dulu lengkap dengan bidCount bid valid', async () => {
+    it('mengembalikan array terbaru dulu lengkap dengan bidCount, media item, dan currency snapshot', async () => {
       const res = await api('/api/auctions/history');
 
       expect(res.status).toBe(200);
@@ -333,6 +386,9 @@ describe('REST API MultiBid Live', () => {
       expect(res.body[2]).toMatchObject({
         id: soldAuction.id,
         itemName: 'Mouse Wireless',
+        itemDisplayMode: 'image_text',
+        itemImageUrl: 'https://cdn.example.com/mouse.png',
+        currency: { type: 'text', value: 'USD', position: 'prefix', thousandSeparator: ',' },
         status: 'SOLD',
         finalPrice: 110000,
         winnerUsername: 'andi_yt',
@@ -418,12 +474,12 @@ describe('REST API MultiBid Live', () => {
       const soldStart = baseStart;
       const soldEnd = baseStart + 125000;
 
-      const sold = repo.createAuction({
+      const sold = await repo.createAuction({
         ...START,
         itemName: trickyName,
         startedAt: soldStart,
       });
-      repo.insertBid({
+      await repo.insertBid({
         auctionId: sold.id,
         platform: 'tiktok',
         username: 'budi_santoso',
@@ -432,7 +488,7 @@ describe('REST API MultiBid Live', () => {
         rawMessage: '!bid 175k',
         serverTimestamp: soldStart + 5000,
       });
-      repo.finalizeAuction(sold.id, {
+      await repo.finalizeAuction(sold.id, {
         status: 'SOLD',
         finalPrice: 175000,
         winnerUsername: 'budi_santoso',
@@ -443,19 +499,19 @@ describe('REST API MultiBid Live', () => {
       });
 
       const cancelledStart = baseStart + 200000;
-      const cancelled = repo.createAuction({
+      const cancelled = await repo.createAuction({
         ...START,
         itemName: 'Mouse, Wireless',
         startedAt: cancelledStart,
       });
-      repo.finalizeAuction(cancelled.id, {
+      await repo.finalizeAuction(cancelled.id, {
         status: 'CANCELLED',
         endReason: 'NO_BIDS',
         endedAt: cancelledStart + 60000,
       });
 
       const liveStart = baseStart + 400000;
-      const live = repo.createAuction({
+      const live = await repo.createAuction({
         ...START,
         itemName: 'Kaos Polos "Premium"',
         startedAt: liveStart,
@@ -743,6 +799,179 @@ describe('REST API MultiBid Live', () => {
     });
   });
 
+  // -------------------------------------------------------------------------
+  // Auth & HOST_KEY protection
+  // -------------------------------------------------------------------------
+  describe('HOST_KEY auth', () => {
+    it('reports required: false and allows /auth/verify when hostKey is unset', async () => {
+      const status = await api('/api/auth/status');
+      expect(status.status).toBe(200);
+      expect(status.body).toEqual({ required: false });
+
+      const verify = await postJson('/api/auth/verify', {});
+      expect(verify.status).toBe(200);
+      expect(verify.body).toEqual({ ok: true });
+    });
+
+    it('enforces HOST_KEY on protected endpoints while keeping public endpoints open', async () => {
+      await mountServer({ hostKey: 'secret-host-key' });
+
+      const status = await api('/api/auth/status');
+      expect(status.status).toBe(200);
+      expect(status.body).toEqual({ required: true });
+
+      const health = await api('/api/health');
+      expect(health.status).toBe(200);
+
+      const settings = await api('/api/settings');
+      expect(settings.status).toBe(200);
+      expect(settings.body.language).toBe('id');
+
+      expect((await postJson('/api/auth/verify', {})).status).toBe(401);
+      expect((await postJson('/api/auth/verify', { hostKey: 'wrong' })).status).toBe(401);
+      expect(
+        (await postJson('/api/auth/verify', {}, { 'x-host-key': 'secret-host-key' })).body,
+      ).toEqual({ ok: true });
+      expect((await postJson('/api/auth/verify', { hostKey: 'secret-host-key' })).status).toBe(200);
+
+      // Protected routes reject missing header
+      const protectedCalls = [
+        api('/api/auctions/history'),
+        api('/api/auctions/history?hostKey=secret-host-key'),
+        api('/api/auctions/export'),
+        api('/api/blacklist'),
+        postJson('/api/blacklist', { platform: 'tiktok', username: 'budi' }),
+        api('/api/blacklist/tiktok/budi', { method: 'DELETE' }),
+        putJson('/api/settings', { language: 'en' }),
+        putJson('/api/settings?hostKey=secret-host-key', { language: 'en' }),
+        uploadFile(PNG_BUF, 'item.png', 'image/png'),
+      ];
+      for (const promise of protectedCalls) {
+        const res = await promise;
+        expect(res.status).toBe(401);
+        expect(res.body.error.code).toBe('UNAUTHORIZED');
+      }
+
+      // Export CSV allows ?hostKey= and keeps exact 11 columns + raw integers
+      await repo.createAuction({ ...START, itemName: 'Watch', openBid: 250000, startedAt: LOCAL_T0 });
+      const exported = await api('/api/auctions/export?hostKey=secret-host-key');
+      expect(exported.status).toBe(200);
+      expect(exported.headers.get('content-type')).toBe('text/csv; charset=utf-8');
+      const rows = parseCsv(exported.text);
+      expect(rows[0]).toEqual([...CSV_COLUMNS]);
+      expect(rows[0]).toHaveLength(11);
+      expect(rows[1][6]).toBe('250000');
+
+      // Matching x-host-key header allows protected operations
+      const historyAuthed = await api('/api/auctions/history', {
+        headers: { 'x-host-key': 'secret-host-key' },
+      });
+      expect(historyAuthed.status).toBe(200);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Settings
+  // -------------------------------------------------------------------------
+  describe('GET/PUT /api/settings', () => {
+    it('returns default settings and persists updates, broadcasting settings:update', async () => {
+      const initial = await api('/api/settings');
+      expect(initial.status).toBe(200);
+      expect(initial.body).toMatchObject({
+        language: 'id',
+        currency: {
+          type: 'text',
+          value: 'Rp',
+          position: 'prefix',
+          thousandSeparator: '.',
+        },
+        overlay: { position: 'bottom', compact: false },
+      });
+
+      // Updating non-currency fields broadcasts settings:update but does not call onCurrencyChanged.
+      const langRes = await putJson('/api/settings', {
+        language: 'en',
+        overlay: { position: 'top', compact: true },
+      });
+      expect(langRes.status).toBe(200);
+      expect(langRes.body).toMatchObject({
+        language: 'en',
+        overlay: { position: 'top', compact: true },
+      });
+      expect(currencyChanges).toEqual([]);
+      expect(allBroadcasts).toEqual([{ event: 'settings:update', payload: langRes.body }]);
+
+      // Updating currency triggers onCurrencyChanged and broadcasts settings:update.
+      const nextCurrency = {
+        type: 'image',
+        value: 'https://cdn.example.com/coin.png',
+        position: 'suffix',
+        thousandSeparator: ',',
+      };
+      const curRes = await putJson('/api/settings', { currency: nextCurrency });
+      expect(curRes.status).toBe(200);
+      expect(curRes.body.currency).toEqual(nextCurrency);
+      expect(currencyChanges).toEqual([nextCurrency]);
+      expect(allBroadcasts[1]).toEqual({ event: 'settings:update', payload: curRes.body });
+
+      // Follow-up patch with only currency.value must still validate against current type ('image').
+      const badFollowUp = await putJson('/api/settings', {
+        currency: { value: 'javascript:alert(1)' },
+      });
+      expect(badFollowUp.status).toBe(400);
+      expect(badFollowUp.body.error.code).toBe('INVALID_PAYLOAD');
+    });
+
+    it.each([
+      'javascript:alert(1)',
+      'data:image/svg+xml,<svg></svg>',
+      'file:///etc/passwd',
+    ])('rejects unsafe currency logo URL %s with 400 INVALID_PAYLOAD', async (unsafeUrl) => {
+      const res = await putJson('/api/settings', {
+        currency: { type: 'image', value: unsafeUrl },
+      });
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        error: { code: 'INVALID_PAYLOAD', message: expect.any(String) },
+      });
+      expect(allBroadcasts).toEqual([]);
+      expect(currencyChanges).toEqual([]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Uploads
+  // -------------------------------------------------------------------------
+  describe('POST /api/uploads', () => {
+    it('accepts valid raster PNG and returns 201 { url, mimeType, size }', async () => {
+      const res = await uploadFile(PNG_BUF, 'item.png', 'image/png', { kind: 'currency' });
+      expect(res.status).toBe(201);
+      expect(res.body.mimeType).toBe('image/png');
+      expect(res.body.size).toBe(PNG_BUF.length);
+      expect(res.body.url).toMatch(/^\/uploads\/currency\/[0-9a-f-]{36}\.png$/);
+    });
+
+    it('rejects spoofed .png containing SVG script with 400 INVALID_PAYLOAD', async () => {
+      const res = await uploadFile(SVG_BUF, 'evil.png', 'image/png');
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        error: { code: 'INVALID_PAYLOAD', message: expect.any(String) },
+      });
+    });
+
+    it('rejects missing file and oversized (> 2 MB) uploads with 400 INVALID_PAYLOAD', async () => {
+      const empty = await api('/api/uploads', { method: 'POST', body: new FormData() });
+      expect(empty.status).toBe(400);
+      expect(empty.body.error.code).toBe('INVALID_PAYLOAD');
+
+      const oversized = Buffer.alloc(MAX_UPLOAD_BYTES + 1);
+      PNG_BUF.copy(oversized);
+      const tooBig = await uploadFile(oversized, 'huge.png', 'image/png');
+      expect(tooBig.status).toBe(400);
+      expect(tooBig.body.error.code).toBe('INVALID_PAYLOAD');
+    });
+  });
+
   describe('routing & error handler', () => {
     it('endpoint /api tidak dikenal → 404 JSON seragam', async () => {
       const res = await api('/api/tidak-ada');
@@ -841,6 +1070,14 @@ describe('createApiErrorHandler', () => {
     expect(invoke(new URIError('URI rusak'))).toMatchObject({
       status: 400,
       body: { error: { code: 'INVALID_PAYLOAD', message: 'Parameter URL tidak valid' } },
+    });
+    expect(invoke({ code: 'UNAUTHORIZED', message: 'Ditolak' })).toMatchObject({
+      status: 401,
+      body: { error: { code: 'UNAUTHORIZED', message: 'Ditolak' } },
+    });
+    expect(invoke({ code: 'LIMIT_FILE_SIZE', message: 'File too large' })).toMatchObject({
+      status: 400,
+      body: { error: { code: 'INVALID_PAYLOAD', message: expect.any(String) } },
     });
 
     const unexpected = invoke(new Error('rahasia internal'));

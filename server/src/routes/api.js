@@ -1,9 +1,16 @@
 import { Router } from 'express';
 import { PLATFORMS, RepositoryError, normalizeUsername } from '../db/repository.js';
+import { validateSettingsPatch } from '../db/validators.js';
+import {
+  createRequireHostKey,
+  isAuthRequired,
+  verifyHostKey,
+} from '../middleware/hostAuth.js';
+import { createUploadsRouter } from './uploads.js';
 
 /**
  * REST API MultiBid Live (ARCHITECTURE §4.A).
- * Hanya untuk health, riwayat/export, dan blacklist. Aksi lelang sepenuhnya via Socket.io.
+ * Health, autentikasi host, pengaturan global, riwayat/export, blacklist, dan upload media.
  */
 
 export const CONNECTOR_HEALTH_PLATFORMS = Object.freeze(['youtube', 'tiktok', 'twitch']);
@@ -30,6 +37,7 @@ export const CSV_COLUMNS = Object.freeze([
 
 export const API_ERROR_CODES = Object.freeze({
   INVALID_PAYLOAD: 'INVALID_PAYLOAD',
+  UNAUTHORIZED: 'UNAUTHORIZED',
   NOT_FOUND: 'NOT_FOUND',
   BLACKLIST_DUPLICATE: 'BLACKLIST_DUPLICATE',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
@@ -45,6 +53,16 @@ function isPlainObject(value) {
 
 function sendError(res, status, code, message) {
   return res.status(status).json({ error: { code, message } });
+}
+
+function currencyEquals(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.type === b.type &&
+    a.value === b.value &&
+    a.position === b.position &&
+    a.thousandSeparator === b.thousandSeparator
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -202,8 +220,8 @@ function buildConnectorsHealth(snapshot) {
 }
 
 /**
- * Router `/api`. Bergantung pada repository, jam yang dapat diinjeksi, snapshot
- * konektor, dan callback broadcast (dipakai untuk `blacklist:update` ke dashboard).
+ * Router `/api`. Bergantung pada repository async, jam yang dapat diinjeksi,
+ * snapshot konektor, callback broadcast, hook perubahan mata uang, HOST_KEY, dan mediaStorage.
  */
 export function createApiRouter({
   repository,
@@ -211,10 +229,20 @@ export function createApiRouter({
   startedAt = now(),
   getConnectorsSnapshot = () => ({}),
   broadcast = () => {},
+  broadcastAll = () => {},
+  onCurrencyChanged = null,
+  hostKey = '',
+  mediaStorage = null,
 } = {}) {
   if (!repository) throw new Error('createApiRouter membutuhkan repository');
 
   const router = Router();
+  const requireHostKey = createRequireHostKey({ hostKey, allowQueryParam: false });
+  const requireHostKeyWithQuery = createRequireHostKey({ hostKey, allowQueryParam: true });
+
+  // -------------------------------------------------------------------------
+  // Public endpoints
+  // -------------------------------------------------------------------------
 
   // GET /api/health
   router.get('/health', (req, res) => {
@@ -228,19 +256,70 @@ export function createApiRouter({
     });
   });
 
+  // GET /api/auth/status
+  router.get('/auth/status', (req, res) => {
+    res.json({ required: isAuthRequired({ HOST_KEY: hostKey }) });
+  });
+
+  // POST /api/auth/verify
+  router.post('/auth/verify', (req, res) => {
+    if (!isAuthRequired({ HOST_KEY: hostKey })) {
+      return res.json({ ok: true });
+    }
+    const headerKey = req.get('x-host-key');
+    const bodyKey =
+      isPlainObject(req.body) && typeof req.body.hostKey === 'string'
+        ? req.body.hostKey
+        : undefined;
+    const provided = headerKey !== undefined && headerKey !== '' ? headerKey : bodyKey;
+    if (!verifyHostKey(provided, hostKey)) {
+      return sendError(
+        res,
+        401,
+        API_ERROR_CODES.UNAUTHORIZED,
+        'Host key tidak valid atau tidak diberikan',
+      );
+    }
+    return res.json({ ok: true });
+  });
+
+  // GET /api/settings
+  router.get('/settings', async (req, res) => {
+    const settings = await repository.getSettings();
+    return res.json(settings);
+  });
+
+  // -------------------------------------------------------------------------
+  // Protected endpoints
+  // -------------------------------------------------------------------------
+
+  // PUT /api/settings
+  router.put('/settings', requireHostKey, async (req, res) => {
+    const patch = validateSettingsPatch(req.body);
+    const current = await repository.getSettings();
+    const updated = await repository.updateSettings(patch, now());
+
+    if (!currencyEquals(current.currency, updated.currency) && typeof onCurrencyChanged === 'function') {
+      await onCurrencyChanged(updated.currency);
+    }
+
+    broadcastAll('settings:update', updated);
+    return res.status(200).json(updated);
+  });
+
   // GET /api/auctions/history?limit=50&offset=0
-  router.get('/auctions/history', (req, res) => {
+  router.get('/auctions/history', requireHostKey, async (req, res) => {
     const parsed = parseHistoryQuery(req.query);
     if (parsed.error) {
       return sendError(res, 400, API_ERROR_CODES.INVALID_PAYLOAD, parsed.error);
     }
-    const auctions = repository.getHistory({ limit: parsed.limit, offset: parsed.offset });
+    const auctions = await repository.getHistory({ limit: parsed.limit, offset: parsed.offset });
     return res.json(auctions);
   });
 
   // GET /api/auctions/export
-  router.get('/auctions/export', (req, res) => {
-    const auctions = repository.getHistory({ limit: null });
+  router.get('/auctions/export', requireHostKeyWithQuery, async (req, res) => {
+    const auctions = await repository.getHistory({ limit: null });
     const csv = buildHistoryCsv(auctions);
     const stamp = formatFilenameTimestamp(now());
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -248,34 +327,37 @@ export function createApiRouter({
       'Content-Disposition',
       `attachment; filename="multibid-history-${stamp}.csv"`,
     );
-    res.status(200).send(csv);
+    return res.status(200).send(csv);
   });
 
   // GET /api/blacklist
-  router.get('/blacklist', (req, res) => {
-    res.json({ blacklist: repository.listBlacklist() });
+  router.get('/blacklist', requireHostKey, async (req, res) => {
+    const blacklist = await repository.listBlacklist();
+    return res.json({ blacklist });
   });
 
   // POST /api/blacklist
-  router.post('/blacklist', (req, res) => {
+  router.post('/blacklist', requireHostKey, async (req, res) => {
     const parsed = parseBlacklistPayload(req.body);
     if (parsed.error) {
       return sendError(res, 400, API_ERROR_CODES.INVALID_PAYLOAD, parsed.error);
     }
 
-    const entry = repository.addBlacklist({
+    const entry = await repository.addBlacklist({
       ...parsed.value,
       createdAt: now(),
     });
-    broadcast('blacklist:update', { blacklist: repository.listBlacklist() });
+    const blacklist = await repository.listBlacklist();
+    broadcast('blacklist:update', { blacklist });
     return res.status(201).json(entry);
   });
 
   // DELETE /api/blacklist/:platform/:username
-  router.delete('/blacklist/:platform/:username', (req, res) => {
-    const platform = typeof req.params.platform === 'string'
-      ? req.params.platform.trim().toLowerCase()
-      : '';
+  router.delete('/blacklist/:platform/:username', requireHostKey, async (req, res) => {
+    const platform =
+      typeof req.params.platform === 'string'
+        ? req.params.platform.trim().toLowerCase()
+        : '';
     if (!PLATFORMS.includes(platform)) {
       return sendError(
         res,
@@ -290,7 +372,7 @@ export function createApiRouter({
       return sendError(res, 400, API_ERROR_CODES.INVALID_PAYLOAD, 'username wajib diisi');
     }
 
-    const removed = repository.removeBlacklist(platform, username);
+    const removed = await repository.removeBlacklist(platform, username);
     if (!removed) {
       return sendError(
         res,
@@ -300,9 +382,15 @@ export function createApiRouter({
       );
     }
 
-    broadcast('blacklist:update', { blacklist: repository.listBlacklist() });
+    const blacklist = await repository.listBlacklist();
+    broadcast('blacklist:update', { blacklist });
     return res.json({ ok: true });
   });
+
+  // POST /api/uploads
+  if (mediaStorage) {
+    router.use('/uploads', requireHostKey, createUploadsRouter({ mediaStorage }));
+  }
 
   return router;
 }
@@ -316,6 +404,42 @@ export function createApiErrorHandler({ logger = console } = {}) {
     if (res.headersSent) {
       next(error);
       return;
+    }
+
+    if (error && error.code === 'UNAUTHORIZED') {
+      return sendError(
+        res,
+        401,
+        API_ERROR_CODES.UNAUTHORIZED,
+        error.message || 'Host key tidak valid atau tidak diberikan',
+      );
+    }
+
+    if (error && error.code === 'LIMIT_FILE_SIZE') {
+      return sendError(
+        res,
+        400,
+        API_ERROR_CODES.INVALID_PAYLOAD,
+        'Ukuran file melebihi batas maksimal 2 MB',
+      );
+    }
+
+    if (error && error.code === 'INVALID_PAYLOAD') {
+      return sendError(
+        res,
+        400,
+        API_ERROR_CODES.INVALID_PAYLOAD,
+        error.message || 'Payload tidak valid',
+      );
+    }
+
+    if (error && error.name === 'MulterError') {
+      return sendError(
+        res,
+        400,
+        API_ERROR_CODES.INVALID_PAYLOAD,
+        error.message || 'Upload file tidak valid',
+      );
     }
 
     if (error instanceof RepositoryError) {
@@ -343,7 +467,12 @@ export function createApiErrorHandler({ logger = console } = {}) {
     }
 
     logger?.error?.('[api] kesalahan internal:', error);
-    return sendError(res, 500, API_ERROR_CODES.INTERNAL_ERROR, 'Terjadi kesalahan internal pada server');
+    return sendError(
+      res,
+      500,
+      API_ERROR_CODES.INTERNAL_ERROR,
+      'Terjadi kesalahan internal pada server',
+    );
   };
 }
 
