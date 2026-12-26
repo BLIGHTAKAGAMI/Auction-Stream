@@ -503,6 +503,14 @@ export function createMultiBidServer({
         if (error) next(error);
       });
     });
+  } else {
+    app.get('/', (req, res) => {
+      res.status(200).json({
+        service: 'multibid-live-server',
+        status: 'ok',
+        health: '/api/health',
+      });
+    });
   }
 
   app.use((req, res) => {

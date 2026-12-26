@@ -1,0 +1,15 @@
+.git
+.gitignore
+node_modules
+**/node_modules
+client
+server/data
+.env
+.env.*
+docs
+.superpowers
+*.log
+arsitektur_sistem_data.md
+checklist_pengerjaan_proyek.md
+panduan_ai_coding_agent.md
+product_requirements_document.md

@@ -1,3 +1,12 @@
+---
+title: MultiBid Live Server
+emoji: 🔨
+colorFrom: yellow
+colorTo: gray
+sdk: docker
+app_port: 7860
+---
+
 # MultiBid Live
 
 Multi-platform live auction system supporting YouTube, TikTok, and Twitch chat bids, real-time OBS overlay, customizable currency & item media, and optional host-key authentication.
@@ -5,7 +14,7 @@ Multi-platform live auction system supporting YouTube, TikTok, and Twitch chat b
 ## Architecture
 
 - **Frontend (`client/`):** React + Vite SPA, deployable on **Vercel**.
-- **Backend (`server/`):** Express + Socket.io + live-chat connectors, deployable on **Render Free**.
+- **Backend (`server/`):** Express + Socket.io + live-chat connectors, deployable on **Hugging Face Spaces (Docker Free, no credit card)** or **Render Free**.
 - **Persistence & Media (`server/sql/supabase_schema.sql`):** **Supabase Free** (500 MB PostgreSQL + 1 GB Storage).
 - **Local Fallback:** Without `DATABASE_URL` or Supabase credentials, the server automatically runs offline using SQLite and local uploads in `server/data/uploads`.
 
@@ -44,7 +53,29 @@ npm --prefix client test
 
 > **Note:** Supabase Free projects automatically pause after **7 days of inactivity**. Resume the project in the Supabase dashboard before going live if it has been idle.
 
-### 2. Render Free (Backend Server)
+### 2. Backend Hosting
+
+#### Option A: Hugging Face Spaces (Free, No Credit Card — Recommended)
+
+Runs the Dockerized Node.js 22 backend (`Dockerfile`) on port `7860` with 2 vCPU / 16 GB RAM, full WebSocket/Socket.io support, and a 48-hour idle sleep window (no credit card required).
+
+1. Create a new **Space** on Hugging Face:
+   - SDK: **Docker** (`Blank`)
+   - Visibility: **Public** *(so Vercel & OBS can connect; `/dashboard` remains protected by `HOST_KEY`)*
+   - Hardware: **CPU basic (Free)**
+2. Push this repository (or sync it via GitHub Actions / Hugging Face git remote) to your Space repository so `Dockerfile` and `server/` sit at the Space root.
+3. Open **Settings → Variables and secrets** in your Space and add:
+   - `DATABASE_URL`: Supabase **Session Pooler (IPv4)** connection string (`postgresql://postgres.<ref>:<pass>@aws-0-....pooler.supabase.com:5432/postgres`)
+   - `SUPABASE_URL`: `https://<project-ref>.supabase.co`
+   - `SUPABASE_SERVICE_ROLE_KEY`: Supabase `service_role` key *(keep strictly on the backend, never in `client/`)*
+   - `SUPABASE_STORAGE_BUCKET`: `multibid-media`
+   - `HOST_KEY`: strong secret key to lock `/dashboard` and admin endpoints
+   - `CORS_ORIGIN`: your Vercel URL(s), comma-separated (e.g. `https://your-app.vercel.app`) — or `*` temporarily until Vercel is deployed
+   - Optional: `TWITCH_USERNAME`, `TWITCH_OAUTH`
+4. Wait until the Space status turns **Running** (`GET /` returns `200` JSON health status).
+5. Your backend URL will be `https://<hf-username>-<space-name>.hf.space` — copy it into `VITE_SERVER_URL` in Vercel (without trailing slash).
+
+#### Option B: Render Free
 
 1. Create a new **Blueprint** service in Render pointing to this repository (`render.yaml` configures `rootDir: server`, `buildCommand: npm install`, `startCommand: npm start`, and `healthCheckPath: /api/health`).
 2. Set the environment variables listed in `server/.env.example`:
@@ -58,7 +89,7 @@ npm --prefix client test
 
 1. Import the repository into Vercel and set the Root Directory to `client`.
 2. `client/vercel.json` handles SPA rewrites so `/dashboard` and `/overlay` resolve to `/index.html`.
-3. Set `VITE_SERVER_URL` to your Render backend URL (see `client/.env.example`).
+3. Set `VITE_SERVER_URL` to your Hugging Face Space URL (or Render backend URL) — see `client/.env.example`.
 
 ## Security Notes
 

@@ -1033,6 +1033,17 @@ describe('createMultiBidServer — koneksi & room Socket.io', () => {
     expect(missing.body.error.code).toBe('NOT_FOUND');
   });
 
+  it('serves JSON health response on GET / when static frontend is not configured', async () => {
+    const ctx = await createTestContext({ staticDir: null });
+    const res = await httpJson(`${ctx.url}/`);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      service: 'multibid-live-server',
+      status: 'ok',
+      health: '/api/health',
+    });
+  });
+
   it('createMultiBidServer menolak tanpa repository/stateManager', () => {
     expect(() => createMultiBidServer({})).toThrow(/repository/);
     expect(() => createMultiBidServer({ repository: {} })).toThrow(/stateManager/);
@@ -2423,13 +2434,17 @@ describe('Static frontend & SPA fallback (Fase 6)', () => {
     expect(state.status).toBe('IDLE');
   });
 
-  it('static nonaktif bila index.html tidak ada / staticDir tidak diberikan → route non-API 404 JSON', async () => {
+  it('static nonaktif bila index.html tidak ada / staticDir tidak diberikan → GET / health JSON, route non-API lain 404 JSON', async () => {
     const emptyDir = createStaticFixture({ 'assets/app.js': 'x' });
     for (const staticDir of [undefined, null, emptyDir, path.join(emptyDir, 'tidak-ada')]) {
       const ctx = await createTestContext({ staticDir });
       const root = await httpJson(`${ctx.url}/`);
-      expect(root.status).toBe(404);
-      expect(root.body.error.code).toBe('NOT_FOUND');
+      expect(root.status).toBe(200);
+      expect(root.body).toEqual({
+        service: 'multibid-live-server',
+        status: 'ok',
+        health: '/api/health',
+      });
       const dashboard = await httpJson(`${ctx.url}/dashboard`);
       expect(dashboard.status).toBe(404);
       expect(dashboard.body.error.code).toBe('NOT_FOUND');
