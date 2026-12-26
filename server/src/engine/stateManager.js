@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { createRepository, normalizeUsername, PLATFORMS, RepositoryError } from '../db/repository.js';
+import { DEFAULT_CURRENCY, validateCurrency, validateItemMedia } from '../db/validators.js';
 import { parseBid, validateBid, validateManualBid } from './bidParser.js';
 
 export const STATE_MANAGER_ERROR_CODES = Object.freeze([
@@ -47,11 +48,25 @@ function bidderKey(bidder) {
   return bidder ? `${bidder.platform}\u0000${bidder.username}` : null;
 }
 
+function mapRepositoryError(error) {
+  if (error instanceof RepositoryError) {
+    return new StateError('INVALID_PAYLOAD', error.message);
+  }
+  return error;
+}
+
+function cloneCurrency(currency) {
+  return currency ? { ...currency } : { ...DEFAULT_CURRENCY };
+}
+
 function createIdleState() {
   return {
     auctionId: null,
     status: 'IDLE',
     itemName: null,
+    itemDisplayMode: 'text',
+    itemImageUrl: null,
+    currency: { ...DEFAULT_CURRENCY },
     openBid: null,
     bidIncrement: null,
     binPrice: null,
@@ -119,8 +134,20 @@ export function normalizeStartPayload(payload) {
     payload.antiSnipeExtendSec === undefined ? 15 : payload.antiSnipeExtendSec;
   requireInteger(antiSnipeExtendSec, 'antiSnipeExtendSec', { min: 0 });
 
+  let media;
+  try {
+    media = validateItemMedia({
+      itemDisplayMode: payload.itemDisplayMode,
+      itemImageUrl: payload.itemImageUrl,
+    });
+  } catch (error) {
+    throw mapRepositoryError(error);
+  }
+
   return {
     itemName,
+    itemDisplayMode: media.itemDisplayMode,
+    itemImageUrl: media.itemImageUrl,
     openBid,
     bidIncrement,
     binPrice,
@@ -220,6 +247,18 @@ export class StateManager extends EventEmitter {
     this.deadlineMs = null; // aktif hanya saat LIVE
     this.frozenRemainingMs = 0; // dipakai saat PAUSED (dan nilai awal durasi)
     this.tickHandle = null;
+    this._queue = Promise.resolve();
+    this._shutdown = false;
+  }
+
+  /** Serialisasi seluruh mutasi state dan expiry timer secara FIFO. */
+  _enqueue(task) {
+    const run = this._queue.then(task, task);
+    this._queue = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
   }
 
   // ---------------------------------------------------------------------------
@@ -250,6 +289,9 @@ export class StateManager extends EventEmitter {
       auctionId: st.auctionId,
       status: st.status,
       itemName: st.itemName,
+      itemDisplayMode: st.itemDisplayMode,
+      itemImageUrl: st.itemImageUrl,
+      currency: cloneCurrency(st.currency),
       openBid: st.openBid,
       bidIncrement: st.bidIncrement,
       binPrice: st.binPrice,
@@ -329,7 +371,12 @@ export class StateManager extends EventEmitter {
   }
 
   _scheduleNextTick() {
-    if (this.state.status !== 'LIVE' || this.deadlineMs === null || this.tickHandle !== null) {
+    if (
+      this._shutdown ||
+      this.state.status !== 'LIVE' ||
+      this.deadlineMs === null ||
+      this.tickHandle !== null
+    ) {
       return;
     }
     const remaining = Math.max(0, this.deadlineMs - this.now());
@@ -339,12 +386,22 @@ export class StateManager extends EventEmitter {
 
   _onTick() {
     this.tickHandle = null;
-    if (this.state.status !== 'LIVE' || this.deadlineMs === null) return;
+    if (this._shutdown || this.state.status !== 'LIVE' || this.deadlineMs === null) return;
 
     const nowMs = this.now();
     const remaining = this.deadlineMs - nowMs;
     if (remaining <= 0) {
-      this._handleTimerExpired(nowMs);
+      this._enqueue(async () => {
+        if (this._shutdown || this.state.status !== 'LIVE' || this.deadlineMs === null) return;
+        const tickNow = this.now();
+        if (tickNow < this.deadlineMs) {
+          this._scheduleNextTick();
+          return;
+        }
+        await this._handleTimerExpired(tickNow);
+      }).catch((error) => {
+        console.error('Gagal memproses expiry timer lelang:', error);
+      });
       return;
     }
 
@@ -357,44 +414,38 @@ export class StateManager extends EventEmitter {
   }
 
   /** Finalisasi lelang LIVE yang sudah melewati deadline sebelum aksi lain diproses. */
-  _settleExpiredAuction(nowMs) {
+  async _settleExpiredAuction(nowMs) {
     if (this.state.status !== 'LIVE' || this.deadlineMs === null) return false;
     if (nowMs < this.deadlineMs) return false;
-    this._handleTimerExpired(nowMs);
+    await this._handleTimerExpired(nowMs);
     return true;
   }
 
-  _handleTimerExpired(nowMs) {
+  async _handleTimerExpired(nowMs) {
     if (this.state.status !== 'LIVE' || this.deadlineMs === null) return;
 
-    const validBids = this.repository.getValidBids(this.state.auctionId);
+    const validBids = await this.repository.getValidBids(this.state.auctionId);
     if (validBids.length > 0) {
       this._applyLeaderboard(validBids);
-      const payload = this._finishSold({ reason: 'TIMER', endedAt: nowMs });
+      const payload = await this._finishSold({ reason: 'TIMER', endedAt: nowMs });
       this._emitState(nowMs);
       this.emit('auction:sold', payload);
     } else {
-      const payload = this._finishCancelled({ reason: 'NO_BIDS', endedAt: nowMs });
+      const payload = await this._finishCancelled({ reason: 'NO_BIDS', endedAt: nowMs });
       this._emitState(nowMs);
       this.emit('auction:cancelled', payload);
     }
   }
 
   /** Mengubah state menjadi SOLD + persist DB. Tidak meng-emit event (dilakukan pemanggil). */
-  _finishSold({ reason, endedAt }) {
+  async _finishSold({ reason, endedAt }) {
     const winner = this.state.highestBidder;
     const finalPrice = this.state.currentHighestBid;
     if (!winner || finalPrice === null) {
       throw new StateError('INVALID_STATE', 'Tidak ada penawar untuk difinalisasi sebagai SOLD');
     }
 
-    this.state.status = 'SOLD';
-    this.state.endedAt = endedAt;
-    this.deadlineMs = null;
-    this.frozenRemainingMs = 0;
-    this._clearTickTimer();
-
-    this.repository.finalizeAuction(this.state.auctionId, {
+    await this.repository.finalizeAuction(this.state.auctionId, {
       status: 'SOLD',
       finalPrice,
       winnerUsername: winner.username,
@@ -404,9 +455,17 @@ export class StateManager extends EventEmitter {
       endedAt,
     });
 
+    this.state.status = 'SOLD';
+    this.state.endedAt = endedAt;
+    this.deadlineMs = null;
+    this.frozenRemainingMs = 0;
+    this._clearTickTimer();
+
     return {
       auctionId: this.state.auctionId,
       itemName: this.state.itemName,
+      itemDisplayMode: this.state.itemDisplayMode,
+      itemImageUrl: this.state.itemImageUrl,
       winner: { ...winner },
       finalPrice,
       reason,
@@ -415,7 +474,13 @@ export class StateManager extends EventEmitter {
   }
 
   /** Mengubah state menjadi CANCELLED + persist DB. Tidak meng-emit event. */
-  _finishCancelled({ reason, endedAt }) {
+  async _finishCancelled({ reason, endedAt }) {
+    await this.repository.finalizeAuction(this.state.auctionId, {
+      status: 'CANCELLED',
+      endReason: reason,
+      endedAt,
+    });
+
     this.state.status = 'CANCELLED';
     this.state.endedAt = endedAt;
     this.state.currentHighestBid = null;
@@ -424,12 +489,6 @@ export class StateManager extends EventEmitter {
     this.deadlineMs = null;
     this.frozenRemainingMs = 0;
     this._clearTickTimer();
-
-    this.repository.finalizeAuction(this.state.auctionId, {
-      status: 'CANCELLED',
-      endReason: reason,
-      endedAt,
-    });
 
     return { auctionId: this.state.auctionId, reason, endedAt };
   }
@@ -440,159 +499,215 @@ export class StateManager extends EventEmitter {
 
   /**
    * Memulai lelang baru (status LIVE). Hanya dari IDLE / SOLD / CANCELLED.
-   * @returns {object} snapshot state terbaru
+   * @returns {Promise<object>} snapshot state terbaru
    */
   startAuction(payload) {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    if (this.state.status === 'LIVE' || this.state.status === 'PAUSED') {
-      throw new StateError('INVALID_STATE', `Tidak dapat memulai lelang saat status ${this.state.status}`);
-    }
-
-    const settings = normalizeStartPayload(payload);
-    const durationMs = settings.durationSeconds * 1000;
-
-    this._clearTickTimer();
-
-    let auction;
-    try {
-      auction = this.repository.createAuction({ ...settings, startedAt: nowMs });
-    } catch (error) {
-      if (error instanceof RepositoryError) {
-        throw new StateError('INVALID_PAYLOAD', error.message);
+      if (this.state.status === 'LIVE' || this.state.status === 'PAUSED') {
+        throw new StateError('INVALID_STATE', `Tidak dapat memulai lelang saat status ${this.state.status}`);
       }
-      throw error;
-    }
 
-    this.state = {
-      auctionId: auction.id,
-      status: 'LIVE',
-      itemName: settings.itemName,
-      openBid: settings.openBid,
-      bidIncrement: settings.bidIncrement,
-      binPrice: settings.binPrice,
-      durationSeconds: settings.durationSeconds,
-      allowPlainNumber: settings.allowPlainNumber,
-      plainNumberMultiplier: settings.plainNumberMultiplier,
-      antiTypoCapMultiplier: settings.antiTypoCapMultiplier,
-      antiSnipeThresholdSec: settings.antiSnipeThresholdSec,
-      antiSnipeExtendSec: settings.antiSnipeExtendSec,
-      currentHighestBid: null,
-      highestBidder: null,
-      topBidders: [],
-      lastExtendedAt: null,
-      startedAt: auction.startedAt ?? nowMs,
-      endedAt: null,
-    };
-    this.deadlineMs = nowMs + durationMs;
-    this.frozenRemainingMs = durationMs;
+      const settings = normalizeStartPayload(payload);
+      const durationMs = settings.durationSeconds * 1000;
 
-    this._scheduleNextTick();
-    this._emitState(nowMs);
-    return this._buildSnapshot(nowMs);
+      const appSettings = await this.repository.getSettings();
+      let currency = { ...DEFAULT_CURRENCY };
+      if (appSettings?.currency) {
+        try {
+          currency = validateCurrency(appSettings.currency);
+        } catch (error) {
+          throw mapRepositoryError(error);
+        }
+      }
+
+      let auction;
+      try {
+        auction = await this.repository.createAuction({
+          ...settings,
+          currency,
+          startedAt: nowMs,
+        });
+      } catch (error) {
+        throw mapRepositoryError(error);
+      }
+
+      this._clearTickTimer();
+      this.state = {
+        auctionId: auction.id,
+        status: 'LIVE',
+        itemName: settings.itemName,
+        itemDisplayMode: auction.itemDisplayMode ?? settings.itemDisplayMode,
+        itemImageUrl:
+          auction.itemImageUrl !== undefined ? auction.itemImageUrl : settings.itemImageUrl,
+        currency: cloneCurrency(auction.currency ?? currency),
+        openBid: settings.openBid,
+        bidIncrement: settings.bidIncrement,
+        binPrice: settings.binPrice,
+        durationSeconds: settings.durationSeconds,
+        allowPlainNumber: settings.allowPlainNumber,
+        plainNumberMultiplier: settings.plainNumberMultiplier,
+        antiTypoCapMultiplier: settings.antiTypoCapMultiplier,
+        antiSnipeThresholdSec: settings.antiSnipeThresholdSec,
+        antiSnipeExtendSec: settings.antiSnipeExtendSec,
+        currentHighestBid: null,
+        highestBidder: null,
+        topBidders: [],
+        lastExtendedAt: null,
+        startedAt: auction.startedAt ?? nowMs,
+        endedAt: null,
+      };
+      this.deadlineMs = nowMs + durationMs;
+      this.frozenRemainingMs = durationMs;
+
+      this._scheduleNextTick();
+      this._emitState(nowMs);
+      return this._buildSnapshot(nowMs);
+    });
   }
 
   /** Menjeda lelang LIVE; timer dibekukan. */
   pause() {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    if (this.state.status !== 'LIVE') {
-      throw new StateError('INVALID_STATE', 'Hanya lelang berstatus LIVE yang dapat dijeda');
-    }
+      if (this.state.status !== 'LIVE') {
+        throw new StateError('INVALID_STATE', 'Hanya lelang berstatus LIVE yang dapat dijeda');
+      }
 
-    const remaining = this.deadlineMs - nowMs;
-    if (remaining <= 0) {
-      this._handleTimerExpired(nowMs);
-      throw new StateError('INVALID_STATE', 'Lelang telah berakhir');
-    }
+      const remaining = this.deadlineMs - nowMs;
+      if (remaining <= 0) {
+        await this._handleTimerExpired(nowMs);
+        throw new StateError('INVALID_STATE', 'Lelang telah berakhir');
+      }
 
-    this.frozenRemainingMs = remaining;
-    this.deadlineMs = null;
-    this.state.status = 'PAUSED';
-    this._clearTickTimer();
-    this.repository.updateAuctionStatus(this.state.auctionId, 'PAUSED');
-    this._emitState(nowMs);
-    return this._buildSnapshot(nowMs);
+      await this.repository.updateAuctionStatus(this.state.auctionId, 'PAUSED');
+      this.frozenRemainingMs = remaining;
+      this.deadlineMs = null;
+      this.state.status = 'PAUSED';
+      this._clearTickTimer();
+      this._emitState(nowMs);
+      return this._buildSnapshot(nowMs);
+    });
   }
 
   /** Melanjutkan lelang PAUSED dari sisa waktu yang dibekukan. */
   resume() {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    if (this.state.status !== 'PAUSED') {
-      throw new StateError('INVALID_STATE', 'Hanya lelang berstatus PAUSED yang dapat dilanjutkan');
-    }
+      if (this.state.status !== 'PAUSED') {
+        throw new StateError('INVALID_STATE', 'Hanya lelang berstatus PAUSED yang dapat dilanjutkan');
+      }
 
-    this.state.status = 'LIVE';
-    this.deadlineMs = nowMs + this.frozenRemainingMs;
-    this.repository.updateAuctionStatus(this.state.auctionId, 'LIVE');
-    this._emitState(nowMs);
+      await this.repository.updateAuctionStatus(this.state.auctionId, 'LIVE');
+      this.state.status = 'LIVE';
+      this.deadlineMs = nowMs + this.frozenRemainingMs;
+      this._emitState(nowMs);
 
-    if (this.frozenRemainingMs <= 0) {
-      this._handleTimerExpired(nowMs);
-    } else {
-      this._clearTickTimer();
-      this._scheduleNextTick();
-    }
-    return this._buildSnapshot(nowMs);
+      if (this.frozenRemainingMs <= 0) {
+        await this._handleTimerExpired(nowMs);
+      } else {
+        this._clearTickTimer();
+        this._scheduleNextTick();
+      }
+      return this._buildSnapshot(nowMs);
+    });
   }
 
   /** Menghentikan lelang aktif: ada bid → SOLD (HOST_STOP), tanpa bid → CANCELLED (HOST_STOP). */
   stop() {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    if (!LIVE_OR_PAUSED.has(this.state.status)) {
-      throw new StateError('INVALID_STATE', 'Tidak ada lelang aktif yang dapat dihentikan');
-    }
+      if (!LIVE_OR_PAUSED.has(this.state.status)) {
+        throw new StateError('INVALID_STATE', 'Tidak ada lelang aktif yang dapat dihentikan');
+      }
 
-    const validBids = this.repository.getValidBids(this.state.auctionId);
-    if (validBids.length > 0) {
-      this._applyLeaderboard(validBids);
-      const payload = this._finishSold({ reason: 'HOST_STOP', endedAt: nowMs });
-      this._emitState(nowMs);
-      this.emit('auction:sold', payload);
-    } else {
-      const payload = this._finishCancelled({ reason: 'HOST_STOP', endedAt: nowMs });
-      this._emitState(nowMs);
-      this.emit('auction:cancelled', payload);
-    }
-    return this._buildSnapshot(nowMs);
+      const validBids = await this.repository.getValidBids(this.state.auctionId);
+      if (validBids.length > 0) {
+        this._applyLeaderboard(validBids);
+        const payload = await this._finishSold({ reason: 'HOST_STOP', endedAt: nowMs });
+        this._emitState(nowMs);
+        this.emit('auction:sold', payload);
+      } else {
+        const payload = await this._finishCancelled({ reason: 'HOST_STOP', endedAt: nowMs });
+        this._emitState(nowMs);
+        this.emit('auction:cancelled', payload);
+      }
+      return this._buildSnapshot(nowMs);
+    });
   }
 
   /** Menyetel ulang sisa waktu (LIVE/PAUSED) tanpa mengubah durationSeconds & tanpa anti-sniping. */
   resetTimer(payload = {}) {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    if (!LIVE_OR_PAUSED.has(this.state.status)) {
-      throw new StateError('INVALID_STATE', 'Reset timer hanya dapat dilakukan saat lelang LIVE atau PAUSED');
-    }
-    if (payload !== undefined && payload !== null && !isPlainObject(payload)) {
-      throw new StateError('INVALID_PAYLOAD', 'Payload auction:reset_timer harus berupa objek');
-    }
+      if (!LIVE_OR_PAUSED.has(this.state.status)) {
+        throw new StateError('INVALID_STATE', 'Reset timer hanya dapat dilakukan saat lelang LIVE atau PAUSED');
+      }
+      if (payload !== undefined && payload !== null && !isPlainObject(payload)) {
+        throw new StateError('INVALID_PAYLOAD', 'Payload auction:reset_timer harus berupa objek');
+      }
 
-    const rawSeconds = payload?.durationSeconds;
-    const seconds =
-      rawSeconds === undefined || rawSeconds === null ? this.state.durationSeconds : rawSeconds;
-    requireInteger(seconds, 'durationSeconds', { min: 1, max: 86400 });
+      const rawSeconds = payload?.durationSeconds;
+      const seconds =
+        rawSeconds === undefined || rawSeconds === null ? this.state.durationSeconds : rawSeconds;
+      requireInteger(seconds, 'durationSeconds', { min: 1, max: 86400 });
 
-    const nextMs = seconds * 1000;
-    this.frozenRemainingMs = nextMs;
+      const nextMs = seconds * 1000;
+      this.frozenRemainingMs = nextMs;
 
-    if (this.state.status === 'LIVE') {
-      this.deadlineMs = nowMs + nextMs;
-      this._clearTickTimer();
-      this._scheduleNextTick();
-    } else {
-      this.deadlineMs = null;
-    }
+      if (this.state.status === 'LIVE') {
+        this.deadlineMs = nowMs + nextMs;
+        this._clearTickTimer();
+        this._scheduleNextTick();
+      } else {
+        this.deadlineMs = null;
+      }
 
-    this._emitState(nowMs);
-    return this._buildSnapshot(nowMs);
+      this._emitState(nowMs);
+      return this._buildSnapshot(nowMs);
+    });
+  }
+
+  /**
+   * Menyinkronkan snapshot mata uang global ke lelang aktif (LIVE/PAUSED).
+   * Tidak menyentuh DB atau state untuk lelang IDLE / SOLD / CANCELLED.
+   */
+  syncActiveCurrency(currency) {
+    return this._enqueue(async () => {
+      let normalizedCurrency;
+      try {
+        normalizedCurrency = validateCurrency(currency);
+      } catch (error) {
+        throw mapRepositoryError(error);
+      }
+
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
+
+      if (!LIVE_OR_PAUSED.has(this.state.status)) {
+        return this._buildSnapshot(nowMs);
+      }
+
+      try {
+        await this.repository.updateAuctionCurrency(this.state.auctionId, normalizedCurrency);
+      } catch (error) {
+        throw mapRepositoryError(error);
+      }
+
+      this.state.currency = { ...normalizedCurrency };
+      this._emitState(nowMs);
+      return this._buildSnapshot(nowMs);
+    });
   }
 
   /**
@@ -601,40 +716,42 @@ export class StateManager extends EventEmitter {
    * - SOLD: fallback ke penawar berikutnya (SOLD/FALLBACK) atau CANCELLED bila habis.
    */
   undoHighestBid() {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    const status = this.state.status;
-    if (!UNDOABLE_STATUSES.has(status)) {
-      throw new StateError('INVALID_STATE', `Undo tidak dapat dilakukan saat status ${status}`);
-    }
+      const status = this.state.status;
+      if (!UNDOABLE_STATUSES.has(status)) {
+        throw new StateError('INVALID_STATE', `Undo tidak dapat dilakukan saat status ${status}`);
+      }
 
-    const auctionId = this.state.auctionId;
-    const validBids = this.repository.getValidBids(auctionId);
-    if (validBids.length === 0) {
-      throw new StateError('NO_BID_TO_UNDO', 'Tidak ada bid yang dapat dibatalkan');
-    }
+      const auctionId = this.state.auctionId;
+      const validBids = await this.repository.getValidBids(auctionId);
+      if (validBids.length === 0) {
+        throw new StateError('NO_BID_TO_UNDO', 'Tidak ada bid yang dapat dibatalkan');
+      }
 
-    const highestBid = validBids[0];
-    this.repository.invalidateBid(highestBid.id);
-    const remaining = this.repository.getValidBids(auctionId);
-    this._applyLeaderboard(remaining);
+      const highestBid = validBids[0];
+      await this.repository.invalidateBid(highestBid.id);
+      const remaining = await this.repository.getValidBids(auctionId);
+      this._applyLeaderboard(remaining);
 
-    if (status !== 'SOLD') {
-      this._emitState(nowMs);
+      if (status !== 'SOLD') {
+        this._emitState(nowMs);
+        return this._buildSnapshot(nowMs);
+      }
+
+      if (remaining.length > 0) {
+        const payload = await this._finishSold({ reason: 'FALLBACK', endedAt: nowMs });
+        this._emitState(nowMs);
+        this.emit('auction:sold', payload);
+      } else {
+        const payload = await this._finishCancelled({ reason: 'FALLBACK_EXHAUSTED', endedAt: nowMs });
+        this._emitState(nowMs);
+        this.emit('auction:cancelled', payload);
+      }
       return this._buildSnapshot(nowMs);
-    }
-
-    if (remaining.length > 0) {
-      const payload = this._finishSold({ reason: 'FALLBACK', endedAt: nowMs });
-      this._emitState(nowMs);
-      this.emit('auction:sold', payload);
-    } else {
-      const payload = this._finishCancelled({ reason: 'FALLBACK_EXHAUSTED', endedAt: nowMs });
-      this._emitState(nowMs);
-      this.emit('auction:cancelled', payload);
-    }
-    return this._buildSnapshot(nowMs);
+    });
   }
 
   /**
@@ -642,44 +759,46 @@ export class StateManager extends EventEmitter {
    * lalu menghitung ulang pemenang/leaderboard (fallback bila pemenang SOLD terkena).
    */
   kickBidder(payload) {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    const { platform, username, reason } = normalizeKickPayload(payload);
-    if (!UNDOABLE_STATUSES.has(this.state.status)) {
-      throw new StateError('INVALID_STATE', `Kick tidak dapat dilakukan saat status ${this.state.status}`);
-    }
+      const { platform, username, reason } = normalizeKickPayload(payload);
+      if (!UNDOABLE_STATUSES.has(this.state.status)) {
+        throw new StateError('INVALID_STATE', `Kick tidak dapat dilakukan saat status ${this.state.status}`);
+      }
 
-    const wasSold = this.state.status === 'SOLD';
-    const auctionId = this.state.auctionId;
-    const previousWinnerKey = bidderKey(this.state.highestBidder);
+      const wasSold = this.state.status === 'SOLD';
+      const auctionId = this.state.auctionId;
+      const previousWinnerKey = bidderKey(this.state.highestBidder);
 
-    this.repository.upsertBlacklist({ platform, username, reason, createdAt: nowMs });
-    this.repository.invalidateBidsByBidder(auctionId, platform, username);
+      await this.repository.upsertBlacklist({ platform, username, reason, createdAt: nowMs });
+      await this.repository.invalidateBidsByBidder(auctionId, platform, username);
 
-    const remaining = this.repository.getValidBids(auctionId);
-    this._applyLeaderboard(remaining);
-    const blacklistPayload = { blacklist: this.repository.listBlacklist() };
+      const remaining = await this.repository.getValidBids(auctionId);
+      this._applyLeaderboard(remaining);
+      const blacklistPayload = { blacklist: await this.repository.listBlacklist() };
 
-    if (!wasSold) {
-      this._emitState(nowMs);
+      if (!wasSold) {
+        this._emitState(nowMs);
+        this.emit('blacklist:update', blacklistPayload);
+        return this._buildSnapshot(nowMs);
+      }
+
+      if (remaining.length === 0) {
+        const payloadOut = await this._finishCancelled({ reason: 'FALLBACK_EXHAUSTED', endedAt: nowMs });
+        this._emitState(nowMs);
+        this.emit('auction:cancelled', payloadOut);
+      } else if (bidderKey(this.state.highestBidder) !== previousWinnerKey) {
+        const payloadOut = await this._finishSold({ reason: 'FALLBACK', endedAt: nowMs });
+        this._emitState(nowMs);
+        this.emit('auction:sold', payloadOut);
+      } else {
+        this._emitState(nowMs);
+      }
       this.emit('blacklist:update', blacklistPayload);
       return this._buildSnapshot(nowMs);
-    }
-
-    if (remaining.length === 0) {
-      const payloadOut = this._finishCancelled({ reason: 'FALLBACK_EXHAUSTED', endedAt: nowMs });
-      this._emitState(nowMs);
-      this.emit('auction:cancelled', payloadOut);
-    } else if (bidderKey(this.state.highestBidder) !== previousWinnerKey) {
-      const payloadOut = this._finishSold({ reason: 'FALLBACK', endedAt: nowMs });
-      this._emitState(nowMs);
-      this.emit('auction:sold', payloadOut);
-    } else {
-      this._emitState(nowMs);
-    }
-    this.emit('blacklist:update', blacklistPayload);
-    return this._buildSnapshot(nowMs);
+    });
   }
 
   /**
@@ -687,30 +806,32 @@ export class StateManager extends EventEmitter {
    * wajib LIVE, memenuhi minNextBid, menghormati BIN dan anti-sniping.
    */
   manualBid(payload) {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    if (this.state.status !== 'LIVE') {
-      throw new StateError('INVALID_STATE', 'Manual bid hanya dapat dilakukan saat lelang LIVE');
-    }
+      if (this.state.status !== 'LIVE') {
+        throw new StateError('INVALID_STATE', 'Manual bid hanya dapat dilakukan saat lelang LIVE');
+      }
 
-    const { displayName, username, amount } = normalizeManualBidPayload(payload);
-    const verdict = validateManualBid({ state: this.state, amount });
-    if (!verdict.accepted) {
-      const code = verdict.reason === 'AUCTION_NOT_LIVE' ? 'INVALID_STATE' : 'INVALID_PAYLOAD';
-      throw new StateError(code, manualBidErrorMessage(verdict.reason, this.state));
-    }
+      const { displayName, username, amount } = normalizeManualBidPayload(payload);
+      const verdict = validateManualBid({ state: this.state, amount });
+      if (!verdict.accepted) {
+        const code = verdict.reason === 'AUCTION_NOT_LIVE' ? 'INVALID_STATE' : 'INVALID_PAYLOAD';
+        throw new StateError(code, manualBidErrorMessage(verdict.reason, this.state));
+      }
 
-    this._commitAcceptedBid({
-      platform: 'manual',
-      username,
-      displayName,
-      rawMessage: `manual:${amount}`,
-      amount: verdict.effectiveAmount,
-      isBin: verdict.isBin,
-      nowMs,
+      await this._commitAcceptedBid({
+        platform: 'manual',
+        username,
+        displayName,
+        rawMessage: `manual:${amount}`,
+        amount: verdict.effectiveAmount,
+        isBin: verdict.isBin,
+        nowMs,
+      });
+      return this._buildSnapshot(nowMs);
     });
-    return this._buildSnapshot(nowMs);
   }
 
   // ---------------------------------------------------------------------------
@@ -721,57 +842,59 @@ export class StateManager extends EventEmitter {
    * Memproses satu Normalized Chat Message dari aggregator/simulator.
    * Pesan bukan bid diabaikan tanpa event; bid yang gagal memicu `bid:rejected`.
    *
-   * @returns {{ accepted: boolean, ignored: boolean, reason?: string, bid?: object, isBin?: boolean }}
+   * @returns {Promise<{ accepted: boolean, ignored: boolean, reason?: string, bid?: object, isBin?: boolean }>}
    */
   processChatMessage(chatMessage) {
-    const nowMs = this.now();
-    this._settleExpiredAuction(nowMs);
+    return this._enqueue(async () => {
+      const nowMs = this.now();
+      await this._settleExpiredAuction(nowMs);
 
-    const { platform, username, displayName, message } = normalizeChatMessage(chatMessage);
+      const { platform, username, displayName, message } = normalizeChatMessage(chatMessage);
 
-    const parsed = parseBid(message, {
-      allowPlainNumber: this.state.allowPlainNumber ?? true,
-      plainNumberMultiplier: this.state.plainNumberMultiplier ?? 1000,
-    });
-    if (!parsed.isBid) return { accepted: false, ignored: true };
+      const parsed = parseBid(message, {
+        allowPlainNumber: this.state.allowPlainNumber ?? true,
+        plainNumberMultiplier: this.state.plainNumberMultiplier ?? 1000,
+      });
+      if (!parsed.isBid) return { accepted: false, ignored: true };
 
-    const isBlacklisted =
-      this.state.status === 'LIVE'
-        ? this.repository.isBlacklisted(platform, username)
-        : false;
+      const isBlacklisted =
+        this.state.status === 'LIVE'
+          ? await this.repository.isBlacklisted(platform, username)
+          : false;
 
-    const verdict = validateBid({ parsed, state: this.state, isBlacklisted });
-    if (!verdict.accepted) {
-      this.emit('bid:rejected', {
+      const verdict = validateBid({ parsed, state: this.state, isBlacklisted });
+      if (!verdict.accepted) {
+        this.emit('bid:rejected', {
+          platform,
+          username,
+          displayName,
+          message,
+          reason: verdict.reason,
+          serverTimestamp: nowMs,
+        });
+        return { accepted: false, ignored: false, reason: verdict.reason };
+      }
+
+      const committed = await this._commitAcceptedBid({
         platform,
         username,
         displayName,
-        message,
-        reason: verdict.reason,
-        serverTimestamp: nowMs,
+        rawMessage: message,
+        amount: verdict.effectiveAmount,
+        isBin: verdict.isBin,
+        nowMs,
       });
-      return { accepted: false, ignored: false, reason: verdict.reason };
-    }
-
-    const committed = this._commitAcceptedBid({
-      platform,
-      username,
-      displayName,
-      rawMessage: message,
-      amount: verdict.effectiveAmount,
-      isBin: verdict.isBin,
-      nowMs,
+      return { accepted: true, ignored: false, bid: committed.bid, isBin: committed.isBin };
     });
-    return { accepted: true, ignored: false, bid: committed.bid, isBin: committed.isBin };
   }
 
   /**
    * Simpan bid valid, hitung ulang leaderboard, terapkan BIN/anti-sniping,
    * lalu emit event dengan urutan deterministik ARCHITECTURE §4.
    */
-  _commitAcceptedBid({ platform, username, displayName, rawMessage, amount, isBin, nowMs }) {
+  async _commitAcceptedBid({ platform, username, displayName, rawMessage, amount, isBin, nowMs }) {
     const auctionId = this.state.auctionId;
-    const stored = this.repository.insertBid({
+    const stored = await this.repository.insertBid({
       auctionId,
       platform,
       username,
@@ -782,10 +905,10 @@ export class StateManager extends EventEmitter {
     });
     const bid = this._toAcceptedBid(stored);
 
-    this._applyLeaderboard(this.repository.getValidBids(auctionId));
+    this._applyLeaderboard(await this.repository.getValidBids(auctionId));
 
     if (isBin) {
-      const soldPayload = this._finishSold({ reason: 'BIN', endedAt: nowMs });
+      const soldPayload = await this._finishSold({ reason: 'BIN', endedAt: nowMs });
       this._emitState(nowMs);
       this.emit('bid:accepted', {
         auctionId,
@@ -833,6 +956,7 @@ export class StateManager extends EventEmitter {
 
   /** Membersihkan timer aktif dan seluruh listener (dipanggil saat server shutdown). */
   shutdown() {
+    this._shutdown = true;
     this._clearTickTimer();
     this.removeAllListeners();
   }
