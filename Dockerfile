@@ -3,7 +3,7 @@ FROM node:22-bookworm-slim
 WORKDIR /app/server
 
 COPY server/package.json server/package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --ignore-scripts
 
 COPY server/src ./src
 COPY server/sql ./sql
