@@ -6,7 +6,7 @@ import {
   SOCKET_EVENTS,
   useSocket,
 } from './useSocket';
-import { EMPTY_AUCTION_STATE } from '../utils/constants';
+import { DEFAULT_SETTINGS, EMPTY_AUCTION_STATE } from '../utils/constants';
 
 class FakeSocket {
   constructor() {
@@ -115,6 +115,7 @@ describe('useSocket — koneksi & langganan event', () => {
     const { socket, factory } = setupHook('overlay');
     expect(factory).toHaveBeenCalledWith({ auth: { role: 'overlay' } });
     expect(socket.listenerCount(SOCKET_EVENTS.STATE_UPDATE)).toBe(1);
+    expect(socket.listenerCount(SOCKET_EVENTS.SETTINGS_UPDATE)).toBe(1);
     expect(socket.listenerCount(SOCKET_EVENTS.TIMER_TICK)).toBe(1);
     expect(socket.listenerCount(SOCKET_EVENTS.TIMER_EXTENDED)).toBe(1);
     expect(socket.listenerCount(SOCKET_EVENTS.BID_ACCEPTED)).toBe(1);
@@ -278,6 +279,41 @@ describe('useSocket — koneksi & langganan event', () => {
     act(() => socket.trigger(SOCKET_EVENTS.BID_ACCEPTED, { bid: { id: 1 } }));
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledWith({ bid: { id: 1 } });
+  });
+  it('mengirim hostKey hanya untuk dashboard, memperbarui settings dari settings:update, dan menandai authError saat UNAUTHORIZED', () => {
+    const onSettingsUpdate = vi.fn();
+    const { socket: dashSocket, factory: dashFactory, hook: dashHook } = setupHook('dashboard', {
+      hostKey: 'secret-host-key',
+      handlers: { onSettingsUpdate },
+    });
+
+    expect(dashFactory).toHaveBeenCalledWith({
+      auth: { role: 'dashboard', hostKey: 'secret-host-key' },
+    });
+    expect(dashHook.result.current.settings).toEqual(DEFAULT_SETTINGS);
+    expect(dashHook.result.current.authError).toBe(false);
+
+    const updatedSettings = {
+      language: 'en',
+      currency: { type: 'text', value: 'USD', position: 'prefix', thousandSeparator: ',' },
+      overlay: { position: 'top', compact: true },
+    };
+    act(() => dashSocket.trigger(SOCKET_EVENTS.SETTINGS_UPDATE, updatedSettings));
+    expect(dashHook.result.current.settings).toEqual(updatedSettings);
+    expect(onSettingsUpdate).toHaveBeenCalledWith(updatedSettings);
+
+    act(() => dashSocket.trigger('connect_error', new Error('UNAUTHORIZED')));
+    expect(dashHook.result.current.authError).toBe(true);
+    expect(dashHook.result.current.connectionError).toBe('UNAUTHORIZED');
+
+    act(() => dashSocket.trigger('connect'));
+    expect(dashHook.result.current.authError).toBe(false);
+    expect(dashHook.result.current.connectionError).toBeNull();
+
+    const { factory: overlayFactory } = setupHook('overlay', {
+      hostKey: 'secret-host-key',
+    });
+    expect(overlayFactory).toHaveBeenCalledWith({ auth: { role: 'overlay' } });
   });
 });
 

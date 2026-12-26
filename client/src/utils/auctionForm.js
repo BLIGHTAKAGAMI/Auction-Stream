@@ -1,7 +1,12 @@
 /** Validasi & pembentukan payload form Dashboard (ARCHITECTURE §5.1). */
 
+import { isValidClientMediaUrl } from '../config/server';
+import { ITEM_DISPLAY_MODES } from './constants';
+
 export const DEFAULT_AUCTION_FORM = Object.freeze({
   itemName: '',
+  itemDisplayMode: 'text',
+  itemImageUrl: '',
   openBid: '100000',
   bidIncrement: '10000',
   durationSeconds: '180',
@@ -35,6 +40,31 @@ export function buildStartPayload(form = {}) {
   if (!itemName) return { ok: false, error: 'Nama barang wajib diisi' };
   if (itemName.length > 120) {
     return { ok: false, error: 'Nama barang maksimal 120 karakter' };
+  }
+
+  const itemDisplayMode = form.itemDisplayMode ?? 'text';
+  if (!ITEM_DISPLAY_MODES.includes(itemDisplayMode)) {
+    return { ok: false, error: 'Mode tampilan barang tidak valid' };
+  }
+
+  const rawImageUrl =
+    form.itemImageUrl === null || form.itemImageUrl === undefined
+      ? ''
+      : String(form.itemImageUrl).trim();
+  const itemImageUrl = rawImageUrl === '' ? null : rawImageUrl;
+
+  if (itemDisplayMode === 'image_text' || itemDisplayMode === 'image_only') {
+    if (!itemImageUrl || !isValidClientMediaUrl(itemImageUrl)) {
+      return {
+        ok: false,
+        error: 'URL gambar barang wajib valid (http/https atau /uploads/...) untuk mode gambar',
+      };
+    }
+  } else if (itemImageUrl !== null && !isValidClientMediaUrl(itemImageUrl)) {
+    return {
+      ok: false,
+      error: 'URL gambar barang harus berupa http(s) atau /uploads/... (maks 1000 karakter)',
+    };
   }
 
   const openBid = parseInteger(form.openBid, 'Open bid', { min: 1 });
@@ -96,6 +126,8 @@ export function buildStartPayload(form = {}) {
     ok: true,
     payload: {
       itemName,
+      itemDisplayMode,
+      itemImageUrl,
       openBid: openBid.value,
       bidIncrement: bidIncrement.value,
       durationSeconds: durationSeconds.value,

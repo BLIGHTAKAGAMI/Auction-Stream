@@ -16,6 +16,8 @@ describe('buildStartPayload', () => {
       ok: true,
       payload: {
         itemName: 'Keyboard Custom',
+        itemDisplayMode: 'text',
+        itemImageUrl: null,
         openBid: 100000,
         bidIncrement: 10000,
         durationSeconds: 180,
@@ -113,6 +115,85 @@ describe('buildStartPayload', () => {
       ok: false,
       error: 'Pengaturan angka polos tidak valid',
     });
+  });
+
+  it('memvalidasi itemDisplayMode dan itemImageUrl dengan aturan URL media ketat', () => {
+    expect(
+      buildStartPayload(
+        validForm({
+          itemDisplayMode: 'image_text',
+          itemImageUrl: 'https://cdn.example.com/item.webp',
+        }),
+      ),
+    ).toMatchObject({
+      ok: true,
+      payload: {
+        itemDisplayMode: 'image_text',
+        itemImageUrl: 'https://cdn.example.com/item.webp',
+      },
+    });
+
+    expect(
+      buildStartPayload(
+        validForm({
+          itemDisplayMode: 'image_only',
+          itemImageUrl: '/uploads/item-1.png',
+        }),
+      ),
+    ).toMatchObject({
+      ok: true,
+      payload: {
+        itemDisplayMode: 'image_only',
+        itemImageUrl: '/uploads/item-1.png',
+      },
+    });
+
+    expect(
+      buildStartPayload(validForm({ itemDisplayMode: 'image_text', itemImageUrl: '' })).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(validForm({ itemDisplayMode: 'image_only', itemImageUrl: '   ' })).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: 'javascript:alert(1)' }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'text', itemImageUrl: 'javascript:alert(1)' }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: 'data:image/png;base64,abc' }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: '/uploads/%2e%2e/secret.png' }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: 'file:///etc/passwd' }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: '/uploads/foo\\bar.png' }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: `/uploads/${'a'.repeat(1000)}.png` }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      buildStartPayload(
+        validForm({ itemDisplayMode: 'image_text', itemImageUrl: '/uploads/bad\u0007.png' }),
+      ).ok,
+    ).toBe(false);
   });
 });
 

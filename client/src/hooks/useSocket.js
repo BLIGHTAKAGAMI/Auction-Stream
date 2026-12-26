@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io as defaultIo } from 'socket.io-client';
-import { EMPTY_AUCTION_STATE } from '../utils/constants';
+import { SERVER_URL } from '../config/server';
+import { DEFAULT_SETTINGS, EMPTY_AUCTION_STATE } from '../utils/constants';
 
 /**
  * Hook koneksi Socket.io + state lelang real-time (ARCHITECTURE §4.B).
@@ -15,6 +16,7 @@ import { EMPTY_AUCTION_STATE } from '../utils/constants';
 
 export const SOCKET_EVENTS = Object.freeze({
   STATE_UPDATE: 'state:update',
+  SETTINGS_UPDATE: 'settings:update',
   TIMER_TICK: 'timer:tick',
   TIMER_EXTENDED: 'timer:extended',
   BID_ACCEPTED: 'bid:accepted',
@@ -54,14 +56,23 @@ export function normalizeAck(response) {
 
 export function useSocket(
   role = 'dashboard',
-  { handlers = {}, socketFactory, url, ackTimeoutMs = ACK_TIMEOUT_MS } = {},
+  {
+    handlers = {},
+    socketFactory,
+    url = SERVER_URL || undefined,
+    hostKey = '',
+    ackTimeoutMs = ACK_TIMEOUT_MS,
+  } = {},
 ) {
   const normalizedRole = role === 'overlay' ? 'overlay' : 'dashboard';
   const isDashboard = normalizedRole === 'dashboard';
+  const trimmedHostKey = typeof hostKey === 'string' ? hostKey.trim() : '';
 
   const [connected, setConnected] = useState(false);
   const [connectionError, setConnectionError] = useState(null);
+  const [authError, setAuthError] = useState(false);
   const [state, setState] = useState(EMPTY_AUCTION_STATE);
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [connectors, setConnectors] = useState({});
   const [blacklist, setBlacklist] = useState([]);
@@ -85,7 +96,11 @@ export function useSocket(
   }, []);
 
   useEffect(() => {
-    const auth = { role: normalizedRole };
+    setAuthError(false);
+    const auth = {
+      role: normalizedRole,
+      ...(isDashboard && trimmedHostKey ? { hostKey: trimmedHostKey } : {}),
+    };
     const socket =
       typeof socketFactory === 'function'
         ? socketFactory({ auth })
@@ -108,6 +123,7 @@ export function useSocket(
     bind('connect', () => {
       setConnected(true);
       setConnectionError(null);
+      setAuthError(false);
     });
 
     bind('disconnect', () => {
@@ -121,6 +137,9 @@ export function useSocket(
           ? error.message
           : 'Tidak dapat terhubung ke server';
       setConnectionError(message);
+      if (message === 'UNAUTHORIZED') {
+        setAuthError(true);
+      }
     });
 
     bind(SOCKET_EVENTS.STATE_UPDATE, (payload) => {
@@ -134,6 +153,13 @@ export function useSocket(
           : 0,
       );
       emitHandler('onStateUpdate', next);
+    });
+
+    bind(SOCKET_EVENTS.SETTINGS_UPDATE, (payload) => {
+      const next =
+        payload && typeof payload === 'object' ? payload : DEFAULT_SETTINGS;
+      setSettings(next);
+      emitHandler('onSettingsUpdate', next);
     });
 
     bind(SOCKET_EVENTS.TIMER_TICK, (payload) => {
@@ -212,7 +238,7 @@ export function useSocket(
         // Abaikan error saat pembersihan koneksi.
       }
     };
-  }, [normalizedRole, isDashboard, socketFactory, url, rejectPending]);
+  }, [normalizedRole, isDashboard, trimmedHostKey, socketFactory, url, rejectPending]);
 
   /**
    * Mengirim event Client → Server dan menunggu ack.
@@ -287,7 +313,9 @@ export function useSocket(
   return {
     connected,
     connectionError,
+    authError,
     state,
+    settings,
     remainingSeconds,
     connectors,
     blacklist,

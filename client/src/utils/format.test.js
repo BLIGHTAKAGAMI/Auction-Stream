@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   CONNECTOR_STATUS_LABELS,
   END_REASON_LABELS,
+  formatAmountWithCurrency,
   formatClockTime,
   formatDateTime,
+  formatNumberWithSeparator,
   formatRupiah,
   formatTimer,
   getAuctionStatusLabel,
@@ -39,6 +41,51 @@ describe('formatRupiah', () => {
 
   it('menerima string angka dari API', () => {
     expect(formatRupiah('50000')).toBe('Rp 50.000');
+  });
+});
+
+describe('formatNumberWithSeparator & formatAmountWithCurrency', () => {
+  it('memformat angka dengan pemisah ribuan titik atau koma', () => {
+    expect(formatNumberWithSeparator(150000, '.')).toBe('150.000');
+    expect(formatNumberWithSeparator(150000, ',')).toBe('150,000');
+    expect(formatNumberWithSeparator(-25000, ',')).toBe('-25,000');
+    expect(formatNumberWithSeparator(null)).toBe('—');
+  });
+
+  it('memformat nominal sesuai konfigurasi mata uang prefix/suffix/emoji/image', () => {
+    expect(
+      formatAmountWithCurrency(150000, {
+        type: 'text',
+        value: 'Pts',
+        position: 'suffix',
+        thousandSeparator: ',',
+      }),
+    ).toBe('150,000 Pts');
+    expect(
+      formatAmountWithCurrency(150000, {
+        type: 'emoji',
+        value: '💎',
+        position: 'prefix',
+        thousandSeparator: '.',
+      }),
+    ).toBe('💎 150.000');
+    expect(
+      formatAmountWithCurrency(-150000, {
+        type: 'emoji',
+        value: '🪙',
+        position: 'suffix',
+        thousandSeparator: '.',
+      }),
+    ).toBe('-150.000 🪙');
+    expect(
+      formatAmountWithCurrency(150000, {
+        type: 'image',
+        value: '/uploads/logo.png',
+        position: 'prefix',
+        thousandSeparator: '.',
+      }),
+    ).toBe('¤ 150.000');
+    expect(formatAmountWithCurrency(undefined, undefined, { fallback: 'N/A' })).toBe('N/A');
   });
 });
 

@@ -15,11 +15,40 @@ export const CONNECTOR_PLATFORMS = Object.freeze(['youtube', 'tiktok', 'twitch']
 export const KICKABLE_STATUSES = Object.freeze(['LIVE', 'PAUSED', 'SOLD']);
 export const UNDOABLE_STATUSES = Object.freeze(['LIVE', 'PAUSED', 'SOLD']);
 
+export const ITEM_DISPLAY_MODES = Object.freeze(['text', 'image_text', 'image_only']);
+export const OVERLAY_POSITIONS = Object.freeze([
+  'bottom',
+  'top',
+  'bottom-left',
+  'bottom-right',
+]);
+
+export const DEFAULT_CURRENCY = Object.freeze({
+  type: 'text',
+  value: 'Rp',
+  position: 'prefix',
+  thousandSeparator: '.',
+});
+
+export const DEFAULT_OVERLAY = Object.freeze({
+  position: 'bottom',
+  compact: false,
+});
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  language: 'id',
+  currency: DEFAULT_CURRENCY,
+  overlay: DEFAULT_OVERLAY,
+});
+
 /** Nilai awal sebelum snapshot `state:update` pertama diterima dari server. */
 export const EMPTY_AUCTION_STATE = Object.freeze({
   auctionId: null,
   status: AUCTION_STATUS.IDLE,
   itemName: null,
+  itemDisplayMode: 'text',
+  itemImageUrl: null,
+  currency: DEFAULT_CURRENCY,
   openBid: null,
   bidIncrement: null,
   binPrice: null,

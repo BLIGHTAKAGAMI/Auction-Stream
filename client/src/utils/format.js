@@ -1,4 +1,6 @@
-/** Helper format tampilan (rupiah, waktu, timer, label domain) untuk UI. */
+/** Helper format tampilan (mata uang, waktu, timer, label domain) untuk UI. */
+
+import { DEFAULT_CURRENCY } from './constants';
 
 const MONTHS_ID = Object.freeze([
   'Jan',
@@ -67,16 +69,60 @@ function toFiniteNumber(value) {
 }
 
 /**
- * Format nominal rupiah tanpa desimal: `150000` → `"Rp 150.000"`.
+ * Memformat angka bulat dengan pemisah ribuan `.` atau `,`.
  * Nilai null/tidak valid dikembalikan ke `fallback` (default `"—"`).
  */
-export function formatRupiah(value, { fallback = '—' } = {}) {
+export function formatNumberWithSeparator(
+  value,
+  separator = '.',
+  { fallback = '—' } = {},
+) {
   const numeric = toFiniteNumber(value);
   if (numeric === null) return fallback;
   const rounded = Math.round(numeric);
   const sign = rounded < 0 ? '-' : '';
-  const digits = String(Math.abs(rounded)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
-  return `${sign}Rp ${digits}`;
+  const sep = separator === ',' ? ',' : '.';
+  const digits = String(Math.abs(rounded)).replace(/\B(?=(\d{3})+(?!\d))/g, sep);
+  return `${sign}${digits}`;
+}
+
+/**
+ * Format nominal dengan konfigurasi mata uang (teks, emoji, atau fallback `¤` untuk gambar).
+ */
+export function formatAmountWithCurrency(
+  value,
+  currency = DEFAULT_CURRENCY,
+  { fallback = '—' } = {},
+) {
+  const numeric = toFiniteNumber(value);
+  if (numeric === null) return fallback;
+  const resolved =
+    currency && typeof currency === 'object' ? currency : DEFAULT_CURRENCY;
+  const type = resolved.type ?? DEFAULT_CURRENCY.type;
+  const position = resolved.position === 'suffix' ? 'suffix' : 'prefix';
+  const separator =
+    resolved.thousandSeparator ?? DEFAULT_CURRENCY.thousandSeparator;
+  const rounded = Math.round(numeric);
+  const sign = rounded < 0 ? '-' : '';
+  const formattedAbs = formatNumberWithSeparator(Math.abs(rounded), separator);
+  const rawSymbol =
+    typeof resolved.value === 'string' && resolved.value.trim() !== ''
+      ? resolved.value.trim()
+      : DEFAULT_CURRENCY.value;
+  const symbol = type === 'image' ? '¤' : rawSymbol;
+
+  if (position === 'suffix') {
+    return `${sign}${formattedAbs} ${symbol}`;
+  }
+  return `${sign}${symbol} ${formattedAbs}`;
+}
+
+/**
+ * Format nominal rupiah tanpa desimal: `150000` → `"Rp 150.000"`.
+ * Nilai null/tidak valid dikembalikan ke `fallback` (default `"—"`).
+ */
+export function formatRupiah(value, options) {
+  return formatAmountWithCurrency(value, DEFAULT_CURRENCY, options);
 }
 
 /**

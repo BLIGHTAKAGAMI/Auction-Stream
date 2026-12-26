@@ -17,6 +17,10 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
+      '/uploads': {
+        target: BACKEND_TARGET,
+        changeOrigin: true,
+      },
     },
   },
   test: {
