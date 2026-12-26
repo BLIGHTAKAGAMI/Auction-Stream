@@ -3,6 +3,7 @@ server/data/
 client/dist/
 .env
 .env.*
+!.env.example
 *.log
 arsitektur_sistem_data.md
 checklist_pengerjaan_proyek.md

@@ -176,7 +176,7 @@ async function createE2EContext() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multibid-e2e-'));
   registerCleanup(() => fs.rmSync(dir, { recursive: true, force: true }));
   const clock = createManualClock(T0);
-  const runtime = createRuntime({
+  const runtime = await createRuntime({
     dbPath: path.join(dir, 'e2e.db'),
     connectors: {},
     now: clock.now,
@@ -191,7 +191,9 @@ async function createE2EContext() {
   const dashboard = await connectClient(url, 'dashboard');
   const overlay = await connectClient(url, 'overlay');
   await waitForEvent(dashboard, 'state:update', (state) => state.status === 'IDLE');
+  await waitForEvent(dashboard, 'settings:update');
   await waitForEvent(overlay, 'state:update', (state) => state.status === 'IDLE');
+  await waitForEvent(overlay, 'settings:update');
   await waitForEvent(dashboard, 'blacklist:update');
   await waitFor(() => eventsNamed(dashboard, 'connector:status').length === 3, {
     label: 'connector:status awal',
@@ -433,6 +435,8 @@ describe('E2E simulasi lelang penuh (Fase 6)', () => {
     expect(soldBin).toEqual({
       auctionId: 1,
       itemName: 'Kamera Mirrorless Retro',
+      itemDisplayMode: 'text',
+      itemImageUrl: null,
       winner: { username: 'andi_yt', displayName: 'Andi YT', platform: 'youtube' },
       finalPrice: 500000,
       reason: 'BIN',
@@ -471,6 +475,8 @@ describe('E2E simulasi lelang penuh (Fase 6)', () => {
     expect(fallbackSold).toEqual({
       auctionId: 1,
       itemName: 'Kamera Mirrorless Retro',
+      itemDisplayMode: 'text',
+      itemImageUrl: null,
       winner: { username: 'budi_tamu', displayName: 'Budi Tamu', platform: 'manual' },
       finalPrice: 140000,
       reason: 'FALLBACK',
@@ -941,5 +947,122 @@ describe('E2E jalur negatif (Fase 6)', () => {
       end_reason: 'HOST_STOP',
       ended_at: T0 + 5000,
     });
+  });
+
+  it('mid-auction currency switch: past SOLD auction keeps original currency snapshot while active auction adopts new currency', async () => {
+    const { clock, url, dashboard, overlay } = await createE2EContext();
+
+    // Auction 1 runs & sells under default Rp currency snapshot.
+    let overlayFrom = overlay.events.length;
+    expect(
+      await emitAck(dashboard.socket, 'auction:start', {
+        itemName: 'Item Pertama',
+        openBid: 100000,
+        bidIncrement: 10000,
+        durationSeconds: 30,
+      }),
+    ).toEqual({ ok: true });
+    await waitForEvent(overlay, 'state:update', (s) => s.status === 'LIVE', { from: overlayFrom });
+    expect(
+      await sendChat(dashboard, {
+        platform: 'youtube',
+        username: 'andi_yt',
+        displayName: 'Andi YT',
+        message: '!bid 100k',
+      }),
+    ).toEqual({ ok: true });
+    await waitForEvent(overlay, 'bid:accepted', (p) => p.currentHighestBid === 100000, {
+      from: overlayFrom,
+    });
+    expect(await emitAck(dashboard.socket, 'auction:stop')).toEqual({ ok: true });
+    await waitForEvent(overlay, 'auction:sold', (p) => p.auctionId === 1, { from: overlayFrom });
+
+    // Auction 2 starts with default Rp, then switches currency mid-auction to USD.
+    clock.advance(5000);
+    overlayFrom = overlay.events.length;
+    expect(
+      await emitAck(dashboard.socket, 'auction:start', {
+        itemName: 'Item Kedua',
+        openBid: 50,
+        bidIncrement: 5,
+        durationSeconds: 30,
+        plainNumberMultiplier: 1,
+      }),
+    ).toEqual({ ok: true });
+    const auction2Live = await waitForEvent(
+      overlay,
+      'state:update',
+      (s) => s.auctionId === 2 && s.status === 'LIVE',
+      { from: overlayFrom },
+    );
+    expect(auction2Live.currency).toEqual({
+      type: 'text',
+      value: 'Rp',
+      position: 'prefix',
+      thousandSeparator: '.',
+    });
+
+    const usdCurrency = {
+      type: 'text',
+      value: 'USD',
+      position: 'prefix',
+      thousandSeparator: ',',
+    };
+    const updateAck = await emitAck(dashboard.socket, 'settings:update', {
+      currency: usdCurrency,
+    });
+    expect(updateAck.ok).toBe(true);
+    expect(updateAck.settings.currency).toEqual(usdCurrency);
+    await waitForEvent(overlay, 'settings:update', (s) => s.currency.value === 'USD', {
+      from: overlayFrom,
+    });
+    await waitForEvent(
+      overlay,
+      'state:update',
+      (s) => s.auctionId === 2 && s.currency?.value === 'USD',
+      { from: overlayFrom },
+    );
+
+    expect(
+      await sendChat(dashboard, {
+        platform: 'twitch',
+        username: 'citra_tw',
+        displayName: 'Citra',
+        message: '!bid 50',
+      }),
+    ).toEqual({ ok: true });
+    await waitForEvent(overlay, 'bid:accepted', (p) => p.auctionId === 2, { from: overlayFrom });
+    expect(await emitAck(dashboard.socket, 'auction:stop')).toEqual({ ok: true });
+    await waitForEvent(overlay, 'auction:sold', (p) => p.auctionId === 2, { from: overlayFrom });
+
+    const historyRes = await fetch(`${url}/api/auctions/history`);
+    expect(historyRes.status).toBe(200);
+    const history = await historyRes.json();
+    expect(history).toHaveLength(2);
+    expect(history[0]).toMatchObject({
+      id: 2,
+      itemName: 'Item Kedua',
+      status: 'SOLD',
+      currency: usdCurrency,
+    });
+    expect(history[1]).toMatchObject({
+      id: 1,
+      itemName: 'Item Pertama',
+      status: 'SOLD',
+      currency: {
+        type: 'text',
+        value: 'Rp',
+        position: 'prefix',
+        thousandSeparator: '.',
+      },
+    });
+
+    const csvRes = await fetch(`${url}/api/auctions/export`);
+    expect(csvRes.status).toBe(200);
+    const lines = (await csvRes.text()).split('\n');
+    expect(lines[0]).toBe(CSV_HEADER);
+    expect(lines[0].split(',')).toHaveLength(11);
+    expect(lines[1]).toContain(',Item Kedua,SOLD,Citra,citra_tw,twitch,50,50,HOST_STOP,');
+    expect(lines[2]).toContain(',Item Pertama,SOLD,Andi YT,andi_yt,youtube,100000,100000,HOST_STOP,');
   });
 });

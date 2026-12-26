@@ -19,6 +19,7 @@ import {
   SOCKET_ROOMS,
   createMultiBidServer,
   createRuntime,
+  resolveCorsOrigin,
   resolveServerConfig,
   startServer,
   toAckError,
@@ -249,6 +250,11 @@ function emitAck(socket, event, ...args) {
 
 async function createTestContext({
   connectors = {},
+  env,
+  hostKey,
+  corsOrigin,
+  mediaStorage,
+  localUploadDir,
   startedAt = T0 - 5000,
   logger = SILENT_LOGGER,
   onClose,
@@ -266,6 +272,11 @@ async function createTestContext({
     repository: repo,
     stateManager,
     connectors,
+    env,
+    hostKey,
+    corsOrigin,
+    mediaStorage,
+    localUploadDir,
     now: clock.now,
     startedAt,
     logger,
@@ -297,6 +308,7 @@ describe('toAckError', () => {
       new StateError('INVALID_PAYLOAD', 'payload salah'),
       new StateError('INVALID_STATE', 'state salah'),
       new StateError('NO_BID_TO_UNDO', 'tidak ada bid'),
+      new StateError('UNAUTHORIZED', 'ditolak'),
       new ConnectorError('CONNECTOR_ERROR', 'konektor belum tersedia'),
       new AggregatorError('payload simulator salah'),
     ];
@@ -381,6 +393,21 @@ describe('resolveServerConfig', () => {
       expect(() => resolveServerConfig({ PORT: port })).toThrow(/PORT tidak valid/);
     },
   );
+});
+
+describe('resolveCorsOrigin', () => {
+  it('returns * when unset, empty, or * and array of trimmed origins when comma-separated', () => {
+    expect(resolveCorsOrigin(undefined)).toBe('*');
+    expect(resolveCorsOrigin(null)).toBe('*');
+    expect(resolveCorsOrigin('')).toBe('*');
+    expect(resolveCorsOrigin('   ')).toBe('*');
+    expect(resolveCorsOrigin('*')).toBe('*');
+    expect(resolveCorsOrigin(' * ')).toBe('*');
+    expect(resolveCorsOrigin(' , , ')).toBe('*');
+    expect(
+      resolveCorsOrigin(' https://app.vercel.app , https://preview.vercel.app , '),
+    ).toEqual(['https://app.vercel.app', 'https://preview.vercel.app']);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -677,7 +704,7 @@ async function setupDefault({ connectors, ...options } = {}) {
 }
 
 describe('createMultiBidServer — koneksi & room Socket.io', () => {
-  it('dashboard menerima state:update, 3 connector:status, blacklist:update; overlay hanya state:update', async () => {
+  it('dashboard menerima state:update, settings:update, 3 connector:status, blacklist:update; overlay menerima state:update & settings:update', async () => {
     const ctx = await setupDefault();
 
     const dashState = await waitForEvent(ctx.dashboard, 'state:update');
@@ -687,11 +714,22 @@ describe('createMultiBidServer — koneksi & room Socket.io', () => {
     const overlayState = await waitForEvent(ctx.overlay, 'state:update');
     expect(overlayState).toEqual(dashState);
 
+    const dashSettings = await waitForEvent(ctx.dashboard, 'settings:update');
+    const overlaySettings = await waitForEvent(ctx.overlay, 'settings:update');
+    expect(dashSettings.currency).toEqual({
+      type: 'text',
+      value: 'Rp',
+      position: 'prefix',
+      thousandSeparator: '.',
+    });
+    expect(overlaySettings).toEqual(dashSettings);
+
     await waitFor(() => eventsNamed(ctx.dashboard, 'blacklist:update').length === 1, {
       label: 'blacklist:update awal dashboard',
     });
     expect(ctx.dashboard.events.map((event) => event.name)).toEqual([
       'state:update',
+      'settings:update',
       'connector:status',
       'connector:status',
       'connector:status',
@@ -723,7 +761,10 @@ describe('createMultiBidServer — koneksi & room Socket.io', () => {
     expect(eventsNamed(ctx.dashboard, 'blacklist:update')).toEqual([{ blacklist: [] }]);
 
     await delay(80);
-    expect(ctx.overlay.events.map((event) => event.name)).toEqual(['state:update']);
+    expect(ctx.overlay.events.map((event) => event.name)).toEqual([
+      'state:update',
+      'settings:update',
+    ]);
     expect(eventsNamed(ctx.overlay, 'connector:status')).toEqual([]);
     expect(eventsNamed(ctx.overlay, 'blacklist:update')).toEqual([]);
   });
@@ -741,15 +782,255 @@ describe('createMultiBidServer — koneksi & room Socket.io', () => {
       await waitForEvent(client, 'blacklist:update');
       expect(eventsNamed(client, 'connector:status')).toHaveLength(3);
       expect(eventsNamed(client, 'state:update')).toHaveLength(1);
+      expect(eventsNamed(client, 'settings:update')).toHaveLength(1);
     }
 
     for (const client of [overlayUpper, overlayLower]) {
       await waitForEvent(client, 'state:update');
+      await waitForEvent(client, 'settings:update');
     }
     await delay(80);
     for (const client of [overlayUpper, overlayLower]) {
-      expect(client.events.map((event) => event.name)).toEqual(['state:update']);
+      expect(client.events.map((event) => event.name)).toEqual([
+        'state:update',
+        'settings:update',
+      ]);
     }
+  });
+
+  it('rejects dashboard socket connection without valid hostKey when HOST_KEY is set', async () => {
+    const ctx = await createTestContext({ hostKey: 'super-secret-host-key' });
+
+    await expect(connectTestClient(ctx.url, { role: 'dashboard' })).rejects.toThrow(
+      'UNAUTHORIZED',
+    );
+    await expect(connectTestClient(ctx.url)).rejects.toThrow('UNAUTHORIZED');
+    await expect(
+      connectTestClient(ctx.url, { role: 'dashboard', hostKey: 'wrong-key' }),
+    ).rejects.toThrow('UNAUTHORIZED');
+
+    const dashboard = await connectTestClient(ctx.url, {
+      role: 'dashboard',
+      hostKey: 'super-secret-host-key',
+    });
+    await waitForEvent(dashboard, 'blacklist:update');
+    expect(eventsNamed(dashboard, 'settings:update')).toHaveLength(1);
+
+    // Unauthenticated REST calls to protected endpoints return 401
+    for (const [method, endpoint, body] of [
+      ['GET', '/api/blacklist'],
+      ['POST', '/api/blacklist', JSON.stringify({ platform: 'tiktok', username: 'spam' })],
+      ['DELETE', '/api/blacklist/tiktok/spam'],
+      ['PUT', '/api/settings', JSON.stringify({ language: 'en' })],
+      ['POST', '/api/uploads'],
+    ]) {
+      const res = await httpJson(`${ctx.url}${endpoint}`, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body,
+      });
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+    }
+  });
+
+  it('allows overlay socket without hostKey and blocks overlay from emitting auction:stop and settings:update with UNAUTHORIZED', async () => {
+    const ctx = await createTestContext({ hostKey: 'super-secret-host-key' });
+    const dashboard = await connectTestClient(ctx.url, {
+      role: 'dashboard',
+      hostKey: 'super-secret-host-key',
+    });
+    const overlay = await connectTestClient(ctx.url, { role: 'overlay' });
+    await waitForEvent(dashboard, 'blacklist:update');
+    await waitForEvent(overlay, 'settings:update');
+
+    expect(await emitAck(dashboard.socket, 'auction:start', START_PAYLOAD)).toEqual({ ok: true });
+    await waitForEvent(overlay, 'state:update', (s) => s.status === 'LIVE');
+
+    const blockedEvents = [
+      ['auction:start', START_PAYLOAD],
+      ['auction:pause'],
+      ['auction:resume'],
+      ['auction:stop'],
+      ['auction:reset_timer', { durationSeconds: 30 }],
+      ['auction:undo_bid'],
+      ['auction:kick_bidder', { platform: 'tiktok', username: 'andi' }],
+      ['auction:manual_bid', { displayName: 'Host', amount: 150000 }],
+      ['connector:toggle', { platform: 'youtube', enabled: true, targetId: 'vid' }],
+      ['simulator:send', { message: '!bid 150k' }],
+      ['settings:update', { language: 'en' }],
+    ];
+
+    for (const [event, payload] of blockedEvents) {
+      const ack =
+        payload === undefined
+          ? await emitAck(overlay.socket, event)
+          : await emitAck(overlay.socket, event, payload);
+      expect(ack).toEqual({
+        ok: false,
+        error: { code: 'UNAUTHORIZED', message: expect.any(String) },
+      });
+    }
+
+    expect(ctx.stateManager.getState().status).toBe('LIVE');
+    expect((await ctx.repo.getSettings()).language).toBe('id');
+  });
+
+  it('accepts dashboard settings:update, broadcasts to both dashboard and overlay, and syncs live auction currency', async () => {
+    const ctx = await createTestContext();
+    const dashboard = await connectTestClient(ctx.url, { role: 'dashboard' });
+    const overlay = await connectTestClient(ctx.url, { role: 'overlay' });
+
+    // Immediate emit right after connect should never be dropped.
+    const immediateAck = await emitAck(dashboard.socket, 'auction:start', START_PAYLOAD);
+    expect(immediateAck).toEqual({ ok: true });
+    await waitForEvent(overlay, 'state:update', (s) => s.status === 'LIVE');
+    await waitForEvent(dashboard, 'blacklist:update');
+    await waitForEvent(overlay, 'settings:update');
+
+    const invalidAck = await emitAck(dashboard.socket, 'settings:update', {
+      language: 'jp',
+    });
+    expect(invalidAck).toEqual({
+      ok: false,
+      error: { code: 'INVALID_PAYLOAD', message: expect.any(String) },
+    });
+
+    const dashFrom = dashboard.events.length;
+    const overlayFrom = overlay.events.length;
+    const ack = await emitAck(dashboard.socket, 'settings:update', {
+      language: 'en',
+      currency: {
+        type: 'text',
+        value: 'USD',
+        position: 'prefix',
+        thousandSeparator: ',',
+      },
+      overlay: { position: 'top', compact: true },
+    });
+    expect(ack.ok).toBe(true);
+    expect(ack.settings).toMatchObject({
+      language: 'en',
+      currency: {
+        type: 'text',
+        value: 'USD',
+        position: 'prefix',
+        thousandSeparator: ',',
+      },
+      overlay: { position: 'top', compact: true },
+      updatedAt: T0,
+    });
+
+    const dashSettings = await waitForEvent(
+      dashboard,
+      'settings:update',
+      (s) => s.currency.value === 'USD',
+      { from: dashFrom },
+    );
+    const overlaySettings = await waitForEvent(
+      overlay,
+      'settings:update',
+      (s) => s.currency.value === 'USD',
+      { from: overlayFrom },
+    );
+    expect(dashSettings).toEqual(ack.settings);
+    expect(overlaySettings).toEqual(ack.settings);
+
+    const syncedState = await waitForEvent(
+      overlay,
+      'state:update',
+      (s) => s.currency?.value === 'USD',
+      { from: overlayFrom },
+    );
+    expect(syncedState.currency).toEqual({
+      type: 'text',
+      value: 'USD',
+      position: 'prefix',
+      thousandSeparator: ',',
+    });
+    const storedAuction = await ctx.repo.getAuctionById(syncedState.auctionId);
+    expect(storedAuction.currency).toEqual(syncedState.currency);
+
+    // PUT /api/settings also broadcasts settings:update and syncs active currency.
+    const restFrom = overlay.events.length;
+    const putRes = await httpJson(`${ctx.url}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currency: { type: 'emoji', value: '💎', position: 'suffix', thousandSeparator: '.' },
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    await waitForEvent(overlay, 'settings:update', (s) => s.currency.value === '💎', {
+      from: restFrom,
+    });
+    await waitForEvent(overlay, 'state:update', (s) => s.currency?.value === '💎', {
+      from: restFrom,
+    });
+  });
+
+  it('serves CORS headers for whitelisted comma-separated CORS_ORIGIN and rejects disallowed origins', async () => {
+    const ctx = await createTestContext({
+      corsOrigin: ' https://app.vercel.app , https://preview.vercel.app ',
+    });
+
+    const allowed1 = await httpJson(`${ctx.url}/api/health`, {
+      headers: { Origin: 'https://app.vercel.app' },
+    });
+    expect(allowed1.status).toBe(200);
+    expect(allowed1.headers.get('access-control-allow-origin')).toBe('https://app.vercel.app');
+
+    const allowed2 = await httpJson(`${ctx.url}/api/health`, {
+      headers: { Origin: 'https://preview.vercel.app' },
+    });
+    expect(allowed2.status).toBe(200);
+    expect(allowed2.headers.get('access-control-allow-origin')).toBe('https://preview.vercel.app');
+
+    const denied = await httpJson(`${ctx.url}/api/health`, {
+      headers: { Origin: 'https://evil.example' },
+    });
+    expect(denied.headers.get('access-control-allow-origin')).toBeNull();
+
+    const noOrigin = await httpJson(`${ctx.url}/api/health`);
+    expect(noOrigin.status).toBe(200);
+  });
+
+  it('serves /uploads files with X-Content-Type-Options: nosniff', async () => {
+    const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multibid-uploads-'));
+    const staticDir = createStaticFixture({ 'index.html': STATIC_INDEX_HTML });
+    registerCleanup(() => fs.rmSync(uploadDir, { recursive: true, force: true }));
+
+    const ctx = await createTestContext({
+      env: {},
+      localUploadDir: uploadDir,
+      staticDir,
+      hostKey: 'upload-secret',
+    });
+
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00,
+    ]);
+    const form = new FormData();
+    form.append('kind', 'item');
+    form.append('file', new Blob([pngBytes], { type: 'image/png' }), 'test.png');
+
+    const uploaded = await httpJson(`${ctx.url}/api/uploads`, {
+      method: 'POST',
+      headers: { 'x-host-key': 'upload-secret' },
+      body: form,
+    });
+    expect(uploaded.status).toBe(201);
+    expect(uploaded.body.url).toMatch(/^\/uploads\/item\/.+\.png$/);
+
+    const fetched = await fetch(`${ctx.url}${uploaded.body.url}`);
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(Buffer.from(await fetched.arrayBuffer())).toEqual(pngBytes);
+
+    // Missing file under /uploads returns 404 JSON rather than SPA index.html.
+    const missing = await httpJson(`${ctx.url}/uploads/missing`);
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe('NOT_FOUND');
   });
 
   it('createMultiBidServer menolak tanpa repository/stateManager', () => {
@@ -1192,6 +1473,8 @@ describe('createMultiBidServer — routing broadcast event', () => {
     expect(sold).toEqual({
       auctionId: accepted.auctionId,
       itemName: START_PAYLOAD.itemName,
+      itemDisplayMode: 'text',
+      itemImageUrl: null,
       winner: { username: 'citra_tw', displayName: 'Citra', platform: 'tiktok' },
       finalPrice: 500000,
       reason: 'BIN',
@@ -1898,19 +2181,19 @@ describe('createRuntime & startServer', () => {
 
     const seedDb = createDatabase({ dbPath });
     const seedRepo = createRepository(seedDb);
-    const live = seedRepo.createAuction({ ...START_PAYLOAD, startedAt: T0 });
-    const paused = seedRepo.createAuction({
+    const live = await seedRepo.createAuction({ ...START_PAYLOAD, startedAt: T0 });
+    const paused = await seedRepo.createAuction({
       ...START_PAYLOAD,
       itemName: 'Item Paused',
       startedAt: T0 + 1000,
     });
-    seedRepo.updateAuctionStatus(paused.id, 'PAUSED');
-    const sold = seedRepo.createAuction({
+    await seedRepo.updateAuctionStatus(paused.id, 'PAUSED');
+    const sold = await seedRepo.createAuction({
       ...START_PAYLOAD,
       itemName: 'Item Sold',
       startedAt: T0 + 2000,
     });
-    seedRepo.insertBid({
+    await seedRepo.insertBid({
       auctionId: sold.id,
       platform: 'tiktok',
       username: 'budi_santoso',
@@ -1919,7 +2202,7 @@ describe('createRuntime & startServer', () => {
       rawMessage: '!bid 100k',
       serverTimestamp: T0 + 2500,
     });
-    seedRepo.finalizeAuction(sold.id, {
+    await seedRepo.finalizeAuction(sold.id, {
       status: 'SOLD',
       finalPrice: 100000,
       winnerUsername: 'budi_santoso',
@@ -1931,7 +2214,7 @@ describe('createRuntime & startServer', () => {
     seedDb.close();
 
     const recoveryTime = T0 + 100000;
-    const runtime = createRuntime({ dbPath, now: () => recoveryTime, logger: SILENT_LOGGER });
+    const runtime = await createRuntime({ dbPath, now: () => recoveryTime, logger: SILENT_LOGGER });
     registerCleanup(async () => {
       await runtime.close();
     });
@@ -1939,7 +2222,7 @@ describe('createRuntime & startServer', () => {
     expect(runtime.recovered).toBe(2);
     expect(runtime.stateManager.getState().status).toBe('IDLE');
 
-    const history = runtime.repository.getHistory({ limit: null });
+    const history = await runtime.repository.getHistory({ limit: null });
     const byId = new Map(history.map((auction) => [auction.id, auction]));
     expect(byId.get(live.id)).toMatchObject({
       status: 'CANCELLED',
@@ -1977,19 +2260,19 @@ describe('createRuntime & startServer', () => {
     // Hasil recovery tersimpan permanen di file DB.
     const reopened = createDatabase({ dbPath });
     const reopenedRepo = createRepository(reopened);
-    expect(reopenedRepo.getAuctionById(live.id)).toMatchObject({
+    expect(await reopenedRepo.getAuctionById(live.id)).toMatchObject({
       status: 'CANCELLED',
       endReason: 'SERVER_RESTART',
       endedAt: recoveryTime,
     });
-    expect(reopenedRepo.getAuctionById(paused.id).status).toBe('CANCELLED');
-    expect(reopenedRepo.getAuctionById(sold.id).status).toBe('SOLD');
+    expect((await reopenedRepo.getAuctionById(paused.id)).status).toBe('CANCELLED');
+    expect((await reopenedRepo.getAuctionById(sold.id)).status).toBe('SOLD');
     reopened.close();
   });
 
   it('createRuntime menerima database yang diinjeksi dan menutupnya saat close', async () => {
     const db = createDatabase({ dbPath: ':memory:' });
-    const runtime = createRuntime({ database: db, now: () => T0, logger: SILENT_LOGGER });
+    const runtime = await createRuntime({ database: db, now: () => T0, logger: SILENT_LOGGER });
     expect(runtime.recovered).toBe(0);
     expect(runtime.db).toBe(db);
     expect(runtime.stateManager.getState().status).toBe('IDLE');
@@ -1998,11 +2281,11 @@ describe('createRuntime & startServer', () => {
     expect(db.open).toBe(false);
   });
 
-  it('createRuntime menutup DB bila inisialisasi gagal (mis. recovery error)', () => {
+  it('createRuntime menutup DB bila inisialisasi gagal (mis. recovery error)', async () => {
     const db = createDatabase({ dbPath: ':memory:' });
-    expect(() =>
+    await expect(
       createRuntime({ database: db, now: () => -1, logger: SILENT_LOGGER }),
-    ).toThrow();
+    ).rejects.toThrow();
     expect(db.open).toBe(false);
   });
 
@@ -2160,7 +2443,7 @@ describe('Static frontend & SPA fallback (Fase 6)', () => {
     );
 
     const staticDir = createStaticFixture({ 'index.html': STATIC_INDEX_HTML });
-    const runtime = createRuntime({
+    const runtime = await createRuntime({
       database: createDatabase({ dbPath: ':memory:' }),
       connectors: {},
       now: () => T0,
@@ -2179,7 +2462,7 @@ describe('Static frontend & SPA fallback (Fase 6)', () => {
     expect(await dashboard.text()).toBe(STATIC_INDEX_HTML);
     await runtime.close();
 
-    const noStatic = createRuntime({
+    const noStatic = await createRuntime({
       database: createDatabase({ dbPath: ':memory:' }),
       connectors: {},
       now: () => T0,

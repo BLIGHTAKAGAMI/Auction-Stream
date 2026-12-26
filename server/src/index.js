@@ -6,12 +6,14 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
-import { createDatabase } from './db/index.js';
-import { createRepository } from './db/repository.js';
+import { createDatabaseRepository } from './db/factory.js';
+import { RepositoryError, validateSettingsPatch } from './db/validators.js';
 import { createStateManager, StateError } from './engine/stateManager.js';
 import { AggregatorError } from './aggregators/base.js';
 import { Simulator } from './aggregators/simulator.js';
 import { createDefaultConnectors } from './aggregators/index.js';
+import { verifyHostKey } from './middleware/hostAuth.js';
+import { createMediaStorage } from './services/mediaStorage.js';
 import { createApiRouter, createApiErrorHandler, API_ERROR_CODES } from './routes/api.js';
 
 /**
@@ -27,6 +29,10 @@ export const DEFAULT_STATIC_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../client/dist',
 );
+export const DEFAULT_LOCAL_UPLOAD_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../data/uploads',
+);
 export const CONNECTOR_PLATFORMS = Object.freeze(['youtube', 'tiktok', 'twitch']);
 export const SOCKET_ROOMS = Object.freeze({ DASHBOARD: 'dashboard', OVERLAY: 'overlay' });
 
@@ -34,6 +40,7 @@ export const ACK_ERROR_CODES = Object.freeze({
   INVALID_PAYLOAD: 'INVALID_PAYLOAD',
   INVALID_STATE: 'INVALID_STATE',
   NO_BID_TO_UNDO: 'NO_BID_TO_UNDO',
+  UNAUTHORIZED: 'UNAUTHORIZED',
   CONNECTOR_ERROR: 'CONNECTOR_ERROR',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 });
@@ -55,6 +62,52 @@ const DASHBOARD_ROOM_EVENTS = Object.freeze(['bid:rejected', 'blacklist:update']
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function currencyEquals(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.type === b.type &&
+    a.value === b.value &&
+    a.position === b.position &&
+    a.thousandSeparator === b.thousandSeparator
+  );
+}
+
+/**
+ * Mengurai `CORS_ORIGIN`: mengembalikan `'*'` bila kosong/unset/`'*'`,
+ * atau array origin hasil trim non-kosong bila comma-separated.
+ */
+export function resolveCorsOrigin(raw) {
+  if (typeof raw !== 'string') return '*';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '*') return '*';
+
+  const origins = trimmed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+
+  return origins.length === 0 ? '*' : origins;
+}
+
+function createCorsOriginOption(resolvedCorsOrigin) {
+  if (resolvedCorsOrigin === '*') return '*';
+  const allowedOrigins = new Set(resolvedCorsOrigin);
+  return (origin, callback) => {
+    if (!origin || allowedOrigins.has(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(null, false);
+  };
+}
+
+function mapSettingsValidationError(error) {
+  if (error instanceof RepositoryError && error.code === 'INVALID_INPUT') {
+    return new StateError('INVALID_PAYLOAD', error.message);
+  }
+  return error;
 }
 
 /** Error domain konektor; `code` dipetakan ke ack Socket.io. */
@@ -332,6 +385,11 @@ export function createMultiBidServer({
   repository,
   stateManager,
   connectors = {},
+  env = process.env,
+  hostKey,
+  corsOrigin,
+  mediaStorage,
+  localUploadDir,
   now = Date.now,
   startedAt = now(),
   logger = console,
@@ -341,9 +399,30 @@ export function createMultiBidServer({
   if (!repository) throw new Error('createMultiBidServer membutuhkan repository');
   if (!stateManager) throw new Error('createMultiBidServer membutuhkan stateManager');
 
+  const resolvedHostKey =
+    hostKey !== undefined
+      ? typeof hostKey === 'string'
+        ? hostKey.trim()
+        : ''
+      : typeof env?.HOST_KEY === 'string'
+        ? env.HOST_KEY.trim()
+        : '';
+  const resolvedCorsOrigin = resolveCorsOrigin(
+    corsOrigin !== undefined ? corsOrigin : env?.CORS_ORIGIN,
+  );
+  const corsOriginOption = createCorsOriginOption(resolvedCorsOrigin);
+  const resolvedUploadDir =
+    typeof localUploadDir === 'string' && localUploadDir.trim() !== ''
+      ? path.resolve(localUploadDir)
+      : DEFAULT_LOCAL_UPLOAD_DIR;
+  const resolvedMediaStorage =
+    mediaStorage === undefined
+      ? createMediaStorage({ env, localUploadDir: resolvedUploadDir })
+      : mediaStorage;
+
   const app = express();
   app.disable('x-powered-by');
-  app.use(cors());
+  app.use(cors({ origin: corsOriginOption }));
   app.use(express.json({ limit: '1mb' }));
 
   // Frontend build production (opsional): aktif hanya bila folder static berisi index.html.
@@ -354,15 +433,16 @@ export function createMultiBidServer({
 
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
-    cors: { origin: '*', methods: ['GET', 'POST'] },
+    cors: { origin: corsOriginOption, methods: ['GET', 'POST'] },
   });
   const registry = new ConnectorRegistry({ connectors, now });
   const simulator = new Simulator({ now });
   const broadcastToDashboard = (event, payload) =>
     io.to(SOCKET_ROOMS.DASHBOARD).emit(event, payload);
+  const broadcastAll = (event, payload) => io.emit(event, payload);
 
   // -------------------------------------------------------------------------
-  // REST API
+  // REST API & local /uploads static
   // -------------------------------------------------------------------------
   app.use(
     '/api',
@@ -372,6 +452,10 @@ export function createMultiBidServer({
       startedAt,
       getConnectorsSnapshot: () => registry.getSnapshot(),
       broadcast: broadcastToDashboard,
+      broadcastAll,
+      onCurrencyChanged: (currency) => stateManager.syncActiveCurrency(currency),
+      hostKey: resolvedHostKey,
+      mediaStorage: resolvedMediaStorage,
     }),
   );
   app.use('/api', (req, res) => {
@@ -379,6 +463,26 @@ export function createMultiBidServer({
       error: {
         code: API_ERROR_CODES.NOT_FOUND,
         message: `Endpoint tidak ditemukan: ${req.method} ${req.originalUrl}`,
+      },
+    });
+  });
+
+  app.use(
+    '/uploads',
+    express.static(resolvedUploadDir, {
+      index: false,
+      dotfiles: 'deny',
+      fallthrough: true,
+      setHeaders(res) {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+      },
+    }),
+  );
+  app.use('/uploads', (req, res) => {
+    res.status(404).json({
+      error: {
+        code: API_ERROR_CODES.NOT_FOUND,
+        message: `File tidak ditemukan: ${req.method} ${req.originalUrl}`,
       },
     });
   });
@@ -437,28 +541,56 @@ export function createMultiBidServer({
     const aggregator = registry.getAggregator(platform);
     if (!aggregator || typeof aggregator.on !== 'function') continue;
     const onMessage = (chatMessage) => {
-      try {
-        stateManager.processChatMessage(chatMessage);
-      } catch (error) {
-        // Error konektor/pesan tidak boleh menjatuhkan server atau konektor lain.
-        logger?.error?.(`[aggregator:${platform}] gagal memproses pesan chat:`, error);
-      }
+      Promise.resolve()
+        .then(() => stateManager.processChatMessage(chatMessage))
+        .catch((error) => {
+          // Error konektor/pesan tidak boleh menjatuhkan server atau konektor lain.
+          logger?.error?.(`[aggregator:${platform}] gagal memproses pesan chat:`, error);
+        });
     };
     aggregator.on('message', onMessage);
     aggregatorMessageListeners.push([aggregator, onMessage]);
   }
 
-  // Pesan simulator sengaja tidak ditelan: kegagalan pipeline diteruskan ke ack.
+  // Pesan simulator dari socket meneruskan error pipeline ke ack;
+  // pemanggilan simulator.send() langsung tetap mencatat error tanpa unhandled rejection.
+  let capturingSimulator = false;
+  let activeSimulatorResult;
   const onSimulatorMessage = (chatMessage) => {
-    stateManager.processChatMessage(chatMessage);
+    if (capturingSimulator) {
+      activeSimulatorResult = stateManager.processChatMessage(chatMessage);
+      return;
+    }
+    Promise.resolve()
+      .then(() => stateManager.processChatMessage(chatMessage))
+      .catch((error) => {
+        logger?.error?.('[simulator] gagal memproses pesan chat:', error);
+      });
   };
   simulator.on('message', onSimulatorMessage);
 
   // -------------------------------------------------------------------------
-  // Socket.io
+  // Socket.io auth & handlers
   // -------------------------------------------------------------------------
+  io.use((socket, next) => {
+    const role = resolveSocketRole(socket);
+    socket.data.role = role;
+    if (role === SOCKET_ROOMS.OVERLAY) {
+      next();
+      return;
+    }
+    if (resolvedHostKey) {
+      const providedKey = socket.handshake?.auth?.hostKey;
+      if (!verifyHostKey(providedKey, resolvedHostKey)) {
+        next(new Error(ACK_ERROR_CODES.UNAUTHORIZED));
+        return;
+      }
+    }
+    next();
+  });
+
   function registerSocketActions(socket) {
-    const onAction = (event, handler) => {
+    const onAction = (event, handler, mapResult = () => ({ ok: true })) => {
       socket.on(event, (payload, ack) => {
         if (typeof payload === 'function') {
           ack = payload;
@@ -472,12 +604,26 @@ export function createMultiBidServer({
           respond(response);
         };
 
+        if (socket.data.role === SOCKET_ROOMS.OVERLAY) {
+          reply({
+            ok: false,
+            error: {
+              code: ACK_ERROR_CODES.UNAUTHORIZED,
+              message: 'Socket overlay hanya memiliki akses baca',
+            },
+          });
+          return;
+        }
+
         try {
           const result = handler(payload);
           if (result && typeof result.then === 'function') {
-            result.then(() => reply({ ok: true }), (error) => reply(toAckError(error, logger)));
+            result.then(
+              (value) => reply(mapResult(value)),
+              (error) => reply(toAckError(error, logger)),
+            );
           } else {
-            reply({ ok: true });
+            reply(mapResult(result));
           }
         } catch (error) {
           reply(toAckError(error, logger));
@@ -497,25 +643,88 @@ export function createMultiBidServer({
       registry.toggle(payload);
     });
     onAction('simulator:send', (payload) => {
-      simulator.send(payload);
+      activeSimulatorResult = undefined;
+      capturingSimulator = true;
+      try {
+        simulator.send(payload);
+      } catch (error) {
+        activeSimulatorResult = undefined;
+        throw error;
+      } finally {
+        capturingSimulator = false;
+      }
+      const pending = activeSimulatorResult;
+      activeSimulatorResult = undefined;
+      return pending;
     });
+    onAction(
+      'settings:update',
+      async (payload) => {
+        let patch;
+        try {
+          patch = validateSettingsPatch(payload);
+        } catch (error) {
+          throw mapSettingsValidationError(error);
+        }
+
+        const current = await repository.getSettings();
+        let updated;
+        try {
+          updated = await repository.updateSettings(patch, now());
+        } catch (error) {
+          throw mapSettingsValidationError(error);
+        }
+
+        if (!currencyEquals(current.currency, updated.currency)) {
+          await stateManager.syncActiveCurrency(updated.currency);
+        }
+        broadcastAll('settings:update', updated);
+        return updated;
+      },
+      (settings) => ({ ok: true, settings }),
+    );
   }
 
   io.on('connection', (socket) => {
-    const role = resolveSocketRole(socket);
+    const role = socket.data.role ?? resolveSocketRole(socket);
     socket.data.role = role;
     socket.join(role);
 
-    // Snapshot awal: semua client menerima state; dashboard menerima status konektor & blacklist.
-    socket.emit('state:update', stateManager.getState());
-    if (role === SOCKET_ROOMS.DASHBOARD) {
-      for (const platform of CONNECTOR_PLATFORMS) {
-        socket.emit('connector:status', registry.getStatus(platform));
-      }
-      socket.emit('blacklist:update', { blacklist: repository.listBlacklist() });
-    }
+    let disconnected = false;
+    socket.on('disconnect', () => {
+      disconnected = true;
+    });
 
+    // Daftarkan handler aksi SEBELUM operasi async agar emit langsung setelah connect tidak hilang.
     registerSocketActions(socket);
+
+    // Snapshot awal: semua client menerima state + settings; dashboard juga menerima connector & blacklist.
+    socket.emit('state:update', stateManager.getState());
+
+    void (async () => {
+      try {
+        const settings = await repository.getSettings();
+        if (!disconnected && !socket.disconnected) {
+          socket.emit('settings:update', settings);
+        }
+      } catch (error) {
+        logger?.error?.('[socket] gagal mengirim settings awal:', error);
+      }
+
+      if (role === SOCKET_ROOMS.DASHBOARD && !disconnected && !socket.disconnected) {
+        for (const platform of CONNECTOR_PLATFORMS) {
+          socket.emit('connector:status', registry.getStatus(platform));
+        }
+        try {
+          const blacklist = await repository.listBlacklist();
+          if (!disconnected && !socket.disconnected) {
+            socket.emit('blacklist:update', { blacklist });
+          }
+        } catch (error) {
+          logger?.error?.('[socket] gagal mengirim blacklist awal:', error);
+        }
+      }
+    })();
   });
 
   // -------------------------------------------------------------------------
@@ -592,39 +801,54 @@ export function createMultiBidServer({
 }
 
 /**
- * Runtime lengkap: buka DB (atau pakai `database`), buat repository, pulihkan
- * lelang stale (`LIVE`/`PAUSED` → `CANCELLED` + `SERVER_RESTART`), buat state
- * manager & server. `close()` ikut menutup koneksi DB.
+ * Runtime lengkap: buka DB (SQLite lokal atau PostgreSQL via DATABASE_URL/pool),
+ * pulihkan lelang stale (`LIVE`/`PAUSED` → `CANCELLED` + `SERVER_RESTART`),
+ * buat state manager, mediaStorage, & server. `close()` ikut menutup koneksi DB.
  */
-export function createRuntime({
+export async function createRuntime({
   dbPath,
   database,
+  pool,
   connectors,
   env = process.env,
   now = Date.now,
   timers,
   logger = console,
   staticDir = DEFAULT_STATIC_DIR,
+  localUploadDir,
 } = {}) {
-  const db = database ?? createDatabase({ dbPath });
+  const dbHandle = await createDatabaseRepository({ env, dbPath, database, pool });
   try {
-    const repository = createRepository(db);
-    const recovered = repository.recoverStaleAuctions(now());
+    const { repository } = dbHandle;
+    const recovered = await repository.recoverStaleAuctions(now());
     const stateManager = createStateManager({ repository, now, timers });
     // Tanpa injeksi eksplisit, daftarkan tiga konektor platform asli (Fase 5).
     // Objek `{}` yang dikirim pemanggil tetap dihormati sebagai "tanpa konektor".
     const resolvedConnectors =
       connectors ?? createDefaultConnectors({ env, now, timers, logger });
+    const hostKey = typeof env?.HOST_KEY === 'string' ? env.HOST_KEY.trim() : '';
+    const corsOrigin = env?.CORS_ORIGIN;
+    const resolvedUploadDir =
+      typeof localUploadDir === 'string' && localUploadDir.trim() !== ''
+        ? path.resolve(localUploadDir)
+        : DEFAULT_LOCAL_UPLOAD_DIR;
+    const mediaStorage = createMediaStorage({ env, localUploadDir: resolvedUploadDir });
+
     const server = createMultiBidServer({
       repository,
       stateManager,
       connectors: resolvedConnectors,
+      env,
+      hostKey,
+      corsOrigin,
+      mediaStorage,
+      localUploadDir: resolvedUploadDir,
       now,
       logger,
       staticDir,
-      onClose: () => {
+      onClose: async () => {
         try {
-          db.close();
+          await dbHandle.close();
         } catch {
           // DB mungkin sudah ditutup pemanggil.
         }
@@ -633,14 +857,15 @@ export function createRuntime({
 
     return {
       ...server,
-      db,
+      db: dbHandle.db ?? null,
+      dbKind: dbHandle.kind,
       repository,
       stateManager,
       recovered,
     };
   } catch (error) {
     try {
-      db.close();
+      await dbHandle.close();
     } catch {
       // Abaikan bila DB belum/tidak dapat ditutup.
     }
@@ -670,7 +895,7 @@ export function resolveServerConfig(env = process.env) {
 /** Membuat runtime dari environment lalu mulai listen. */
 export async function startServer({ env = process.env, ...runtimeOptions } = {}) {
   const { host, port } = resolveServerConfig(env);
-  const runtime = createRuntime({ ...runtimeOptions, env });
+  const runtime = await createRuntime({ ...runtimeOptions, env });
   try {
     const address = await runtime.listen(port, host);
     const boundPort =

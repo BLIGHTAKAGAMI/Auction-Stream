@@ -1566,7 +1566,7 @@ describe('createRuntime — registrasi konektor default', () => {
   it('mendaftarkan tiga konektor asli saat connectors tidak diinjeksi dan memproses connector:toggle', async () => {
     const fake = createFakeTimers();
     const db = createDatabase({ dbPath: ':memory:' });
-    const runtime = createRuntime({
+    const runtime = await createRuntime({
       database: db,
       env: {},
       timers: fake.timers,
@@ -1654,7 +1654,7 @@ describe('createRuntime — registrasi konektor default', () => {
 
   it('createRuntime({ connectors: {} }) tetap menghormati injeksi objek kosong', async () => {
     const db = createDatabase({ dbPath: ':memory:' });
-    const runtime = createRuntime({
+    const runtime = await createRuntime({
       database: db,
       connectors: {},
       env: {},
