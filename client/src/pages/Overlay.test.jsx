@@ -1,7 +1,7 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Overlay from './Overlay';
-import { EMPTY_AUCTION_STATE } from '../utils/constants';
+import { DEFAULT_SETTINGS, EMPTY_AUCTION_STATE } from '../utils/constants';
 
 const mockSocket = vi.hoisted(() => ({ role: null, options: null, result: null }));
 
@@ -49,8 +49,12 @@ function makeState(overrides = {}) {
   };
 }
 
-function renderOverlay({ state = makeState(), remainingSeconds = state.remainingSeconds ?? 0 } = {}) {
-  mockSocket.result = { state, remainingSeconds };
+function renderOverlay({
+  state = makeState(),
+  remainingSeconds = state.remainingSeconds ?? 0,
+  settings = DEFAULT_SETTINGS,
+} = {}) {
+  mockSocket.result = { state, remainingSeconds, settings };
   const utils = render(<Overlay />);
   const update = (next = {}) => {
     const nextState = next.state ?? mockSocket.result.state;
@@ -58,7 +62,12 @@ function renderOverlay({ state = makeState(), remainingSeconds = state.remaining
       next.remainingSeconds !== undefined
         ? next.remainingSeconds
         : nextState.remainingSeconds ?? mockSocket.result.remainingSeconds;
-    mockSocket.result = { state: nextState, remainingSeconds: nextRemaining };
+    const nextSettings = next.settings ?? mockSocket.result.settings;
+    mockSocket.result = {
+      state: nextState,
+      remainingSeconds: nextRemaining,
+      settings: nextSettings,
+    };
     utils.rerender(<Overlay />);
   };
   const handlers = () => mockSocket.options.handlers;
@@ -365,5 +374,282 @@ describe('Overlay — animasi, SFX, dan event real-time', () => {
     expect(screen.getByTestId('overlay-root')).toHaveAttribute('data-overlay-state', 'live');
     expect(screen.queryByTestId('overlay-sold-card')).not.toBeInTheDocument();
     expect(screen.getByText('Item Baru')).toBeInTheDocument();
+  });
+});
+
+describe('Overlay — posisi, compact, i18n, mata uang, dan media barang', () => {
+  it('menerapkan data-overlay-position="top" dan data-overlay-compact="true" dari settings.overlay', () => {
+    const { update } = renderOverlay({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        overlay: { position: 'top', compact: true },
+      },
+    });
+
+    const root = screen.getByTestId('overlay-root');
+    expect(root).toHaveAttribute('data-overlay-position', 'top');
+    expect(root).toHaveAttribute('data-overlay-compact', 'true');
+
+    update({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        overlay: { position: 'bottom-left', compact: false },
+      },
+    });
+    expect(screen.getByTestId('overlay-root')).toHaveAttribute(
+      'data-overlay-position',
+      'bottom-left',
+    );
+    expect(screen.getByTestId('overlay-root')).toHaveAttribute('data-overlay-compact', 'false');
+
+    update({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        overlay: { position: 'invalid-pos', compact: false },
+      },
+    });
+    expect(screen.getByTestId('overlay-root')).toHaveAttribute(
+      'data-overlay-position',
+      'bottom',
+    );
+  });
+
+  it('menerjemahkan label ke bahasa Inggris saat settings.language === "en"', () => {
+    const enSettings = { ...DEFAULT_SETTINGS, language: 'en' };
+    const { update, handlers } = renderOverlay({ settings: enSettings });
+
+    expect(screen.getByText('TIME LEFT')).toBeInTheDocument();
+    expect(screen.getByText('HIGHEST BID')).toBeInTheDocument();
+    expect(screen.getByText('TOP 3 BIDDERS')).toBeInTheDocument();
+
+    act(() => {
+      handlers().onTimerExtended({
+        auctionId: 12,
+        addedSeconds: 15,
+        remainingSeconds: 57,
+      });
+    });
+    expect(screen.getByTestId('overlay-extend-indicator')).toHaveTextContent(
+      'ANTI-SNIPING +15s',
+    );
+
+    act(() => {
+      handlers().onBidAccepted({
+        auctionId: 12,
+        bid: {
+          id: 9,
+          platform: 'youtube',
+          username: 'andi_yt',
+          displayName: 'Andi YT',
+          amount: 160000,
+          serverTimestamp: 9000,
+        },
+        isBin: false,
+      });
+    });
+    expect(screen.getByTestId('overlay-bid-toast')).toHaveTextContent('NEW BID');
+
+    update({
+      state: makeState({
+        currentHighestBid: null,
+        highestBidder: null,
+        topBidders: [],
+      }),
+      settings: enSettings,
+    });
+    expect(screen.getByText('OPENING BID')).toBeInTheDocument();
+    expect(screen.getAllByText('No bidders yet').length).toBeGreaterThanOrEqual(2);
+
+    update({
+      state: makeState({
+        status: 'SOLD',
+        currentHighestBid: 500000,
+        remainingSeconds: 0,
+      }),
+      remainingSeconds: 0,
+      settings: enSettings,
+    });
+    act(() => {
+      handlers().onAuctionSold({
+        auctionId: 12,
+        reason: 'TIMER',
+      });
+    });
+    expect(screen.getByTestId('overlay-sold-card')).toHaveTextContent('SOLD');
+    expect(screen.getByTestId('overlay-sold-card')).toHaveTextContent(
+      'Time expired — highest bidder wins',
+    );
+  });
+
+  it('merender mata uang emoji kustom pada harga utama, leaderboard, toast, dan layar SOLD', () => {
+    const emojiSettings = {
+      ...DEFAULT_SETTINGS,
+      currency: {
+        type: 'emoji',
+        value: '💎',
+        position: 'prefix',
+        thousandSeparator: ',',
+      },
+    };
+    const { update, handlers } = renderOverlay({ settings: emojiSettings });
+
+    expect(screen.getByTestId('overlay-price')).toHaveTextContent('💎 150,000');
+    const leaderboard = screen.getByTestId('overlay-leaderboard');
+    expect(leaderboard).toHaveTextContent('💎 150,000');
+    expect(leaderboard).toHaveTextContent('💎 140,000');
+    expect(leaderboard).toHaveTextContent('💎 130,000');
+
+    act(() => {
+      handlers().onBidAccepted({
+        auctionId: 12,
+        bid: {
+          id: 10,
+          platform: 'tiktok',
+          username: 'budi_santoso',
+          displayName: 'Budi Santoso',
+          amount: 160000,
+          serverTimestamp: 10000,
+        },
+        isBin: false,
+      });
+    });
+    expect(screen.getByTestId('overlay-bid-toast')).toHaveTextContent('+ 💎 160,000');
+
+    update({
+      state: makeState({
+        status: 'SOLD',
+        currentHighestBid: 500000,
+        remainingSeconds: 0,
+      }),
+      remainingSeconds: 0,
+      settings: emojiSettings,
+    });
+    expect(screen.getByTestId('overlay-sold-price')).toHaveTextContent('💎 500,000');
+  });
+
+  it('merender gambar barang berdampingan dengan itemName pada mode image_text', () => {
+    renderOverlay({
+      state: makeState({
+        itemDisplayMode: 'image_text',
+        itemImageUrl: 'https://cdn.example.com/keyboard.png',
+      }),
+    });
+
+    const img = screen.getByRole('img', { name: 'Mechanical Keyboard Custom 65%' });
+    expect(img).toHaveAttribute('src', 'https://cdn.example.com/keyboard.png');
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+      'Mechanical Keyboard Custom 65%',
+    );
+  });
+
+  it('merender gambar menonjol tanpa heading judul besar pada mode image_only', () => {
+    renderOverlay({
+      state: makeState({
+        itemDisplayMode: 'image_only',
+        itemImageUrl: '/uploads/keyboard-main.webp',
+      }),
+    });
+
+    const img = screen.getByRole('img', { name: 'Mechanical Keyboard Custom 65%' });
+    expect(img).toHaveAttribute('src', '/uploads/keyboard-main.webp');
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+  });
+
+  it('falls back cleanly to itemName text when itemImageUrl fails to load in image_only mode', () => {
+    const { container, update } = renderOverlay({
+      state: makeState({
+        itemDisplayMode: 'image_only',
+        itemImageUrl: 'https://cdn.example.com/broken-404.png',
+      }),
+    });
+
+    const img = screen.getByRole('img', { name: 'Mechanical Keyboard Custom 65%' });
+    fireEvent.error(img);
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+      'Mechanical Keyboard Custom 65%',
+    );
+
+    update({
+      state: makeState({
+        itemDisplayMode: 'image_only',
+        itemImageUrl: 'javascript:alert(1)',
+      }),
+    });
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+      'Mechanical Keyboard Custom 65%',
+    );
+  });
+
+  it('mereset itemImageFailed ketika itemImageUrl berubah ke URL valid baru', () => {
+    const { container, update } = renderOverlay({
+      state: makeState({
+        itemDisplayMode: 'image_only',
+        itemImageUrl: 'https://cdn.example.com/broken-404.png',
+      }),
+    });
+
+    fireEvent.error(screen.getByRole('img', { name: 'Mechanical Keyboard Custom 65%' }));
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getByText('Mechanical Keyboard Custom 65%')).toBeInTheDocument();
+
+    update({
+      state: makeState({
+        itemDisplayMode: 'image_only',
+        itemImageUrl: 'https://cdn.example.com/fixed-item.png',
+      }),
+    });
+
+    const recoveredImg = screen.getByRole('img', { name: 'Mechanical Keyboard Custom 65%' });
+    expect(recoveredImg).toHaveAttribute('src', 'https://cdn.example.com/fixed-item.png');
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+  });
+
+  it('tetap menampilkan gambar barang pada kartu SOLD untuk mode image_text dan image_only', () => {
+    const { container, update } = renderOverlay({
+      state: makeState({
+        status: 'SOLD',
+        itemDisplayMode: 'image_text',
+        itemImageUrl: 'https://cdn.example.com/keyboard-sold.png',
+        currentHighestBid: 500000,
+        remainingSeconds: 0,
+      }),
+      remainingSeconds: 0,
+    });
+
+    const soldCard = screen.getByTestId('overlay-sold-card');
+    expect(
+      within(soldCard).getByRole('img', { name: 'Mechanical Keyboard Custom 65%' }),
+    ).toHaveAttribute('src', 'https://cdn.example.com/keyboard-sold.png');
+    expect(within(soldCard).getByRole('heading', { level: 1 })).toHaveTextContent(
+      'Mechanical Keyboard Custom 65%',
+    );
+
+    update({
+      state: makeState({
+        status: 'SOLD',
+        itemDisplayMode: 'image_only',
+        itemImageUrl: 'https://cdn.example.com/keyboard-sold-only.png',
+        currentHighestBid: 500000,
+        remainingSeconds: 0,
+      }),
+      remainingSeconds: 0,
+    });
+
+    const soldOnlyCard = screen.getByTestId('overlay-sold-card');
+    const soldImg = within(soldOnlyCard).getByRole('img', {
+      name: 'Mechanical Keyboard Custom 65%',
+    });
+    expect(soldImg).toHaveAttribute('src', 'https://cdn.example.com/keyboard-sold-only.png');
+    expect(within(soldOnlyCard).queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+
+    fireEvent.error(soldImg);
+    expect(container.querySelector('img')).toBeNull();
+    expect(within(soldOnlyCard).getByRole('heading', { level: 1 })).toHaveTextContent(
+      'Mechanical Keyboard Custom 65%',
+    );
   });
 });
